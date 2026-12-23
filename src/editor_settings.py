@@ -6,6 +6,11 @@ import sys
 from tempfile import NamedTemporaryFile
 
 DEFAULT_APP_NAME = 'Editor'
+WRITING_DEFAULTS = {
+    'frontmatter_mode': 'auto', 'preview_mode': 'default', 'preview_template': '',
+    'preview_scripts': False, 'preview_live': True, 'preview_sync': True,
+    'preview_keep_position': True,
+}
 
 
 def display_name(value):
@@ -29,14 +34,25 @@ def resolve_path(value, base):
 
 
 def valid_project(root):
-    if root is None:
-        return False
     try:
-        content = root / 'src/content'
-        return ((root / 'package.json').is_file() and content.is_dir()
-                and content.resolve() == content)
+        return root is not None and root.is_dir() and root.resolve() == root
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def article_root(project, value=''):
+    """Resolve a portable article directory without falling back from a bad explicit choice."""
+    if not valid_project(project):
+        raise ValueError('请选择一个有效的项目根目录。')
+    if not value:
+        for name in ('src/content', 'src/pages', 'pages'):
+            if valid_project(project / name):
+                return project / name
+        return project
+    root = resolve_path(str(value), project)
+    if not valid_project(root) or not root.is_relative_to(project):
+        raise ValueError('请在项目根目录内选择一个已有的文章目录，也可以选择项目根目录本身。')
+    return root
 
 
 def source_for_project(value, old, new, previous_source):
@@ -56,6 +72,30 @@ def read_object(raw):
 
 
 class EditorSettings:
+    def writing_for(self, project):
+        """A project change must never authorize another project's template or script."""
+        if not self.project or self.project == project:
+            return {key: self.data.get(key, default) for key, default in WRITING_DEFAULTS.items()}
+        profiles = self.data.get('writing_projects', {})
+        if project and isinstance(profiles, dict):
+            profile = profiles.get(self.paths(project, None)['project'])
+            if profile is None:
+                # Older projects may have been saved with absolute paths.
+                profile = next((v for k, v in profiles.items() if resolve_path(k, self.home) == project), {})
+            if isinstance(profile, dict):
+                return {key: profile.get(key, default) for key, default in WRITING_DEFAULTS.items()}
+        return WRITING_DEFAULTS.copy()
+
+    def switch_writing(self, project):
+        if project == self.project:
+            return
+        new = self.writing_for(project)
+        profiles = self.data.get('writing_projects', {})
+        profiles = profiles.copy() if isinstance(profiles, dict) else {}
+        if self.project:
+            profiles[self.data['project']] = self.writing_for(self.project)
+        self.data.update(new, writing_projects=profiles, project=self.paths(project, None)['project'])
+
     @classmethod
     def local(cls):
         if getattr(sys, 'frozen', False):
@@ -106,6 +146,11 @@ class EditorSettings:
     def source(self):
         return resolve_path(self.data.get('source'), self.project)
 
+    @property
+    def article_dir(self):
+        value = self.data.get('article_dir')
+        return value.strip() if isinstance(value, str) else ''
+
     def flag(self, name):
         value = self.data.get(name)
         return value if isinstance(value, bool) else True
@@ -127,8 +172,15 @@ class EditorSettings:
             source = source.relative_to(project)
         return {'project': location, 'source': source.as_posix() if source else ''}
 
+    def project_paths(self, project, articles):
+        relative = article_root(project, articles).relative_to(project).as_posix()
+        return {'project': self.paths(project, None)['project'], 'article_dir': relative}
+
     def save(self, **changes):
         updated = {**self.data, **changes}
+        if 'task_settings' in changes:
+            updated.pop('source', None)
+            updated.pop('collection', None)
         if updated == self.original:
             return
         if self.path is not None:

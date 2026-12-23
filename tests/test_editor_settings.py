@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from editor_settings import EditorSettings, display_name, resolve_path, source_for_project, valid_project
+from editor_settings import EditorSettings, article_root, display_name, resolve_path, source_for_project, valid_project
 
 
 class SettingsTests(unittest.TestCase):
@@ -21,6 +21,26 @@ class SettingsTests(unittest.TestCase):
         (self.input / '_Prepare').mkdir(parents=True)
         (self.blog / 'package.json').write_text('{}')
         self.path = self.home / 'settings.json'
+
+    def test_writing_preferences_do_not_follow_project_switches(self):
+        other = self.home.parent / 'pages'
+        other.mkdir()
+        settings = EditorSettings(self.home)
+        settings.save(project=str(self.blog), frontmatter_mode='off', preview_mode='html',
+                      preview_template='preview.html', preview_scripts=True)
+        settings.switch_writing(other)
+        self.assertEqual(settings.data['frontmatter_mode'], 'auto')
+        self.assertEqual(settings.data['preview_mode'], 'default')
+        self.assertFalse(settings.data['preview_scripts'])
+        self.assertEqual(settings.data['preview_template'], '')
+        settings.save(preview_mode='mod')
+        settings = EditorSettings(self.home)
+        settings.switch_writing(self.blog)
+        self.assertEqual(settings.data['frontmatter_mode'], 'off')
+        self.assertEqual(settings.data['preview_template'], 'preview.html')
+        self.assertTrue(settings.data['preview_scripts'])
+        settings.switch_writing(other)
+        self.assertEqual(settings.data['preview_mode'], 'mod')
 
     def test_app_name_defaults_and_legacy_settings(self):
         self.assertEqual(EditorSettings(self.home).app_name, 'Editor')
@@ -128,9 +148,41 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.flag('auto_save'))
         for value in ('', '\0', '   ', False, []):
             self.assertIsNone(resolve_path(value, self.home))
-        for path in (None, self.home, self.input, self.blog / 'src/content'):
+        for path in (None, self.home / 'missing', self.path):
             self.assertFalse(valid_project(path))
-        self.assertTrue(valid_project(self.blog))
+        for path in (self.home, self.input, self.blog / 'src/content', self.blog):
+            self.assertTrue(valid_project(path))
+
+    def test_article_directory_priority_and_confinement(self):
+        root = self.home
+        self.assertEqual(article_root(root), root)
+        for name in ('pages', 'src/pages', 'src/content'):
+            (root / name).mkdir(parents=True)
+            self.assertEqual(article_root(root), root / name)
+        self.assertEqual(article_root(root, '.'), root)
+        self.assertEqual(article_root(root, 'pages'), root / 'pages')
+        for value in ('../', str(self.blog), 'src/missing', '\0'):
+            with self.assertRaises(ValueError):
+                article_root(root, value)
+        with self.assertRaises(ValueError):
+            article_root(None)
+
+    def test_article_location_and_task_migration(self):
+        posts = self.blog / 'custom/articles'
+        posts.mkdir(parents=True)
+        settings = EditorSettings(self.home)
+        settings.save(**settings.paths(self.blog, self.input), collection='DF')
+        settings.save(**settings.project_paths(self.blog, posts),
+                      task_settings={'process': {'collection': 'DF', 'source': 'src/content/CTF'}})
+        migrated = EditorSettings(self.home)
+        self.assertEqual(migrated.article_dir, 'custom/articles')
+        self.assertNotIn('source', migrated.data)
+        self.assertNotIn('collection', migrated.data)
+        self.assertEqual(migrated.data['task_settings']['process']['collection'], 'DF')
+        moved = self.base / 'moved'
+        shutil.copytree(self.home.parent, moved)
+        other = EditorSettings(moved / 'Editor')
+        self.assertEqual(article_root(other.project, other.article_dir), moved / self.blog.name / 'custom/articles')
 
     def test_failed_replace_preserves_file(self):
         self.path.write_bytes(b'{"old":true}')

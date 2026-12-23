@@ -18,7 +18,7 @@ class PublishPrompt(str):
 def publish_articles(ctx, reverse=False):
     action = '取消发布' if reverse else '发布'
     source_status, target_status = ('published', 'draft') if reverse else ('draft', 'published')
-    root = contained_path(ctx.project, f'src/content/{ctx.collection}')
+    root = ctx.collection_root(ctx.collection)
     if not root.is_dir():
         raise ValueError('集合目录不存在：' + str(root))
     drafts = {}

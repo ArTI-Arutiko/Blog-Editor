@@ -3,13 +3,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from article_pictures import Pictures
 from document_history import History
 from document_save import (blank_document, destination, initial_fields, new_path,
-                           pending_drafts, write_copy)
+                           pending_drafts, split_editor_document, write_copy)
 from engine.core import Context, read, split_document
 from engine.formatting import document
 from frontmatter_form import COLLECTION_FIELDS, validate
@@ -64,9 +65,47 @@ class DocumentSaves(unittest.TestCase):
 
     def test_destination_limits(self):
         for bad in ('../outside.md', 'CTF/../DF/post.md', 'CTF/_hidden.md', 'CTF/test.txt',
-                    'CTF/missing/sub.md', 'misc.md', 'unknown/test.md'):
+                    'CTF/missing/sub.md', 'unknown/test.md'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 destination(self.root, self.root / bad)
+        self.assertIsNone(destination(self.root, self.root / 'misc.md'))
+
+    def test_plain_markdown_first_save_and_save_as(self):
+        e = self.editor
+        pages = self.project / 'pages'
+        (pages / 'CTF').mkdir(parents=True)
+        e.desk.root = e.document_context.articles = pages
+        e.document_path = new_path(pages, (), project=self.project)
+        target = pages / 'index.md'
+        self.assertEqual(initial_fields(pages, target, {}), {})
+        self.assertEqual(write_copy(e, target, None, {}), self.body)
+        self.assertEqual(read(target), self.body)
+        # The name of a folder under an unrelated pages tree must not trigger a schema.
+        other = pages / 'CTF/other.md'
+        self.assertIsNone(destination(pages, other))
+        e.writing.untitled = False
+        e.document_path = target
+        e.document_front = '---\nlayout: "post" # preserve this\n---\n'
+        saved = write_copy(e, other, None, {'layout': 'post'})
+        self.assertEqual(saved, e.document_front + self.body)
+        e.document_front = ''
+        self.body = '---\nlayout: custom\n---\n手写文章信息'
+        self.assertEqual(write_copy(e, pages / 'copy.md', None, {}), self.body)
+        empty = '---\n---\nfoo: bar\n---\n正文'
+        self.assertEqual(split_editor_document(empty, pages, target)[2], 'foo: bar\n---\n正文')
+        literal = '---\nA section\n---\nText'
+        self.assertEqual(split_editor_document(literal, pages, target), ({}, '', literal))
+
+    def test_custom_root_history_and_untitled_recovery(self):
+        pages = self.project / 'pages'
+        pages.mkdir()
+        virtual = new_path(pages, (), project=self.project)
+        history = History(self.project, virtual, untitled=True)
+        history.record('draft', 'draft')
+        self.assertEqual(pending_drafts(pages, self.project), {virtual})
+        same_name = pages / 'CTF/Crypto.md'
+        self.assertNotEqual(History(self.project, self.target).root, History(self.project, same_name).root)
+        self.assertNotEqual(new_path(pages, (), project=self.project), virtual)
 
     def test_only_referenced_assets_committed_and_numbering_kept(self):
         picture = self.assets.add(Image.new('RGB', (12, 10)))
@@ -92,6 +131,41 @@ class DocumentSaves(unittest.TestCase):
         self.assertIn('/Picture/Knw/New%20File/', saved)
         self.assertNotIn('imageDir:', saved)
         self.assertTrue(next(iter(self.assets.references(saved))).exists())
+
+    def test_mod_image_names_survive_first_save_and_receive_target_metadata(self):
+        self.editor.mods = SimpleNamespace(catalog={'extensions': [
+            {'kind': 'import', 'name': name} for name in ('image.name', 'image.resolve')]})
+        names = iter(('cover.png', '003.png', '1.png'))
+        calls = []
+
+        def override(editor, name, default, **kw):
+            if name == 'image.name':
+                return next(names)
+            if name == 'image.resolve':
+                calls.append((kw['path'], kw['frontmatter'].get('title')))
+            return default
+
+        folder = self.project / 'public/Picture/WpCTF/Crypto'
+        folder.mkdir(parents=True)
+        (folder / '9.png').write_bytes(b'existing')
+        with patch('writing_extensions.asset_override', side_effect=override):
+            self.body = '\n'.join(self.assets.add(Image.new('RGB', (8, 8))) for _ in range(3))
+            saved = write_copy(self.editor, self.target, None, self.data)
+        self.assertEqual({p.name for p in folder.iterdir()}, {'cover.png', '003.png', '1.png', '9.png'})
+        self.assertIn('src="003.png"', saved)
+        self.assertIn((self.target, self.data['title']), calls)
+
+    def test_mod_resolver_skips_shared_asset_scan_and_deletion(self):
+        self.editor.mods = SimpleNamespace(catalog={'extensions': [{'kind': 'import', 'name': 'file.resolve'}]})
+        image = self.assets.folder() / '1.png'
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b'keep')
+        self.editor.document_original = self.editor.document_front + '<img src="1.png" />'
+        self.assertEqual(self.assets.changes(self.editor.document_front), (set(), set()))
+        with patch('article_checks.articles') as scan, patch.object(self.assets, 'commit_assets') as commit:
+            self.assets.save(self.editor.document_front, (set(), {image}))
+            scan.assert_not_called()
+            self.assertEqual(commit.call_args.args[1], set())
 
     def test_conflict_rolls_back_assets(self):
         self.body = self.assets.add(Image.new('RGB', (12, 10)))

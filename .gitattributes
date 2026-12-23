@@ -1,0 +1,2 @@
+# The signed manifest and the referenced script must be byte-identical on Windows.
+Mods/ArTI-Blog.eft/* -text

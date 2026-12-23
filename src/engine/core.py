@@ -50,13 +50,24 @@ def split_document(text):
     return data, match[0], text[match.end():]
 
 
+def split_markdown(text):
+    """In plain Markdown, dashed rules may frame prose instead of YAML."""
+    empty = re.match(r'\A\ufeff?---\r?\n---(?:\r?\n|$)', text)
+    if empty:
+        return {}, empty[0], text[empty.end():]
+    try:
+        return split_document(text)
+    except (ValueError, yaml.YAMLError):
+        return {}, '', text
+
+
 def markdown_files(directory):
     directory = Path(directory)
     if not directory.exists():
         return []
     result = []
     for child in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
-        if child.name.startswith('_') or child.is_symlink():
+        if child.name.startswith('_') or child.is_symlink() or child.is_junction():
             continue
         if child.is_dir():
             result.extend(markdown_files(child))
@@ -84,10 +95,14 @@ def json_default(value):
 
 
 class Context:
-    def __init__(self, project, log, ask, cancelled=None, backup=True, source=None, collection='CTF', stage=None):
+    def __init__(self, project, log, ask, cancelled=None, backup=True, source=None, collection='CTF', stage=None,
+                 *, articles=None, use_prepare=True):
         self.project = Path(project).resolve()
+        self.articles = self.project / (articles if articles is not None else 'src/content')
+        if not self.articles.is_relative_to(self.project) or self.articles.resolve() != self.articles:
+            raise ValueError('文章目录必须位于项目内')
         self.source = Path(source if source is not None else project).resolve()
-        self.prepare = (self.source / '_Prepare').resolve()
+        self.prepare = (self.source / '_Prepare').resolve() if use_prepare else self.project / '_Prepare'
         if not self.prepare.is_relative_to(self.source):
             raise ValueError('_Prepare 不能通过符号链接指向所选目录之外')
         if collection not in ('CTF', 'DF'):
@@ -103,6 +118,12 @@ class Context:
         self.errors = 0
         self._stage_started = False
         self.stage = stage
+
+    def collection_root(self, collection):
+        directory = self.articles / collection
+        if not directory.is_relative_to(self.articles) or directory.resolve() != directory:
+            raise ValueError('集合目录不能超出文章目录或通过链接重定向')
+        return directory
 
     def check(self):
         if self.cancelled.is_set():

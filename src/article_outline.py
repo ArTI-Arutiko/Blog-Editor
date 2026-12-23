@@ -5,11 +5,10 @@ import re
 import tkinter as tk
 from tkinter import font
 
-from editor_theme import BG, BORDER, HOVER, MUTED, PANEL, TEXT
+from editor_theme import ACCENT, BG, BORDER, HOVER, MUTED, PANEL, SCROLL, TEXT
 
 
 HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+')
-ACCENT = '#45ce9e'
 
 
 def heading(line):
@@ -326,7 +325,7 @@ class ArticleOutline:
             y = p(49)+i*pitch
             length = p(15 if i == active else max(5, 13-3*self.depths[row]))
             c.create_line(right-length, y, right, y, width=p(2 if i == active else 1.4),
-                          fill=ACCENT if i == active else '#505050')
+                          fill=ACCENT if i == active else SCROLL)
 
     def draw(self):
         c, p = self.canvas, self.px
@@ -371,7 +370,7 @@ class ArticleOutline:
             top = self.header+round((available-size)*self.offset/maximum)
             self.thumb = (top, size, maximum)
             c.create_line(w-p(4), top+p(2), w-p(4), top+size-p(2), capstyle='round',
-                          width=p(4), fill='#545454')
+                          width=p(4), fill=SCROLL)
         # The header stays fixed while the body scrolls underneath.
         c.create_rectangle(0, 0, w, self.header, fill=BG, outline='')
         c.create_text(p(17), self.header//2, text='大纲', font=self.bold, fill=TEXT, anchor='w')

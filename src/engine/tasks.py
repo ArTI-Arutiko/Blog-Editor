@@ -98,7 +98,7 @@ def move_processed_articles(ctx, files):
         ctx.log('跳过', '文档处理有错误，文章保留在 _Prepare。')
         return
 
-    root = contained_path(ctx.project, f'src/content/{ctx.collection}')
+    root = ctx.collection_root(ctx.collection)
     while True:
         directory = ctx.ask_directory(f'移动到 {root} 下的哪个目录？可输入路径或拖入文件夹，留空跳过。', root)
         if directory is None:

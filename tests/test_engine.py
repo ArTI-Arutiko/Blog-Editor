@@ -416,6 +416,28 @@ class EngineTests(unittest.TestCase):
         self.assertIn('/Picture/WpCTF/new/a.png', read(article))
         self.assertIn('/Picture/WpCTF/old/a.png', read(other))
 
+    def test_migrate_preserves_shared_image_in_custom_pages(self):
+        self.ctx.articles = self.root / 'pages'
+        article = self.file('incoming/_Prepare/move.md', '<img src="/Picture/WpCTF/old/a.png">')
+        old = self.file('public/Picture/WpCTF/old/a.png', 'image')
+        self.file('pages/posts/other.md', '![](/Picture/WpCTF/old/a.png)')
+        self.answers = iter(['old', 'new'])
+        migrate(self.ctx, article)
+        self.assertEqual(read(old), 'image')
+        self.assertIn('/Picture/WpCTF/new/a.png', read(article))
+
+    def test_migrate_project_root_ignores_dependencies_backups_and_junctions(self):
+        self.ctx.articles = self.root
+        article = self.file('incoming/_Prepare/move.md', '<img src="/Picture/WpCTF/old/a.png">')
+        old = self.file('public/Picture/WpCTF/old/a.png', 'image')
+        for folder in ('.git', 'node_modules', '_editor_backups', 'junction'):
+            self.file(folder + '/other.md', '![](/Picture/WpCTF/old/a.png)')
+        self.answers = iter(['old', 'new'])
+        with patch.object(Path, 'is_junction', lambda p: p.name == 'junction'):
+            migrate(self.ctx, article)
+        self.assertFalse(old.exists())
+        self.assertEqual(read(self.root / 'public/Picture/WpCTF/new/a.png'), 'image')
+
     def test_migrate_conflict_or_missing_changes_nothing(self):
         original = '<img src="/Picture/WpCTF/old/a.png">'
         article = self.file('incoming/_Prepare/move.md', original)

@@ -162,10 +162,11 @@ html{scroll-behavior:auto!important}#mask{transition:none}
     }
 }
 
-// The parent controls scroll + refresh. Content is displayed in a scriptless
-// sandbox even when a Markdown document contains raw HTML or inline events.
+// Also embedded by html_preview.py. Astro and ordinary articles stay scriptless.
+// Explicitly trusted HTML scripts run in an opaque iframe without same-origin.
 function viewer() {
     const message = document.querySelector('output')
+    const nonce = document.currentScript?.nonce
     function showError(error) {
         if (message.dataset.error === error && message.childElementCount) return
         message.dataset.error = error
@@ -183,9 +184,39 @@ function viewer() {
         }
         message.append(retry)
     }
-    let frame, revision = 0, synced = -1, position = 0, skip = 0, timer, failures = 0
+    let frame, revision = 0, synced = -1, position = 0, skip = 0, timer, failures = 0, loading
+    function bridge() {
+        let skip = 0
+        window.addEventListener('message', event => {
+            if (event.source !== parent || !Number.isFinite(event.data?.position)) return
+            const el = document.scrollingElement
+            if (!el) return
+            skip = performance.now() + 90
+            el.scrollTop = event.data.position * (el.scrollHeight - el.clientHeight)
+        })
+        document.addEventListener('scroll', () => {
+            const el = document.scrollingElement
+            if (el && performance.now() >= skip)
+                parent.postMessage({position:el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight)}, '*')
+        })
+    }
+    function moved(value) {
+        position = Math.min(1, Math.max(0, value))
+        clearTimeout(timer)
+        const current = revision
+        timer = setTimeout(() => fetch('scroll/' + current + '/' + position,
+            { method:'POST' }).catch(() => {}), 42)
+    }
+    window.addEventListener('message', event => {
+        if (event.source === frame?.contentWindow && Number.isFinite(event.data?.position))
+            moved(event.data.position)
+    })
     function scroll() {
         if (!frame) return
+        if (frame.scripts) {
+            frame.contentWindow.postMessage({position}, '*')
+            return
+        }
         const doc = frame.contentDocument
         if (!doc?.scrollingElement) return
         skip = performance.now() + 90
@@ -194,12 +225,18 @@ function viewer() {
         const element = doc.scrollingElement
         element.scrollTop = position * (element.scrollHeight - element.clientHeight)
     }
-    function update(html) {
+    function update(html, scripts, keep) {
+        loading?.remove()
         const next = document.createElement('iframe')
-        next.sandbox = 'allow-same-origin'
+        loading = next
+        next.scripts = scripts === true
+        next.sandbox = next.scripts ? 'allow-scripts' : 'allow-same-origin'
         next.style.visibility = 'hidden'
         next.onload = () => {
-            if (!next.isConnected) return
+            if (!next.isConnected || loading !== next) return
+            loading = null
+            clearTimeout(timer)
+            if (frame && keep === false) position = 0
             frame?.remove()
             frame = next
             frame.style.visibility = ''
@@ -219,14 +256,13 @@ function viewer() {
                 if (!el) return
                 const nextY = el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight)
                 const flip = (position > 0.001) !== (nextY > 0.001)
-                position = nextY
+                moved(nextY)
                 if (flip) scroll()
-                clearTimeout(timer)
-                timer = setTimeout(() => fetch('scroll/' + revision + '/' + position,
-                    { method:'POST' }).catch(() => {}), 42)
             })
         }
-        next.srcdoc = html
+        next.srcdoc = next.scripts
+            ? html + '<script nonce="' + nonce + '">(' + bridge.toString() + ')()<\/script>'
+            : html
         document.body.append(next)
     }
     async function poll() {
@@ -248,12 +284,12 @@ function viewer() {
                 scroll()
             }
             if (result.html) {
-                update(result.html)
+                update(result.html, result.scripts, result.keep)
                 revision = result.revision
             }
             failures = 0
             if (result.error) showError(result.error)
-            else message.textContent = revision ? '' : '正在使用博客的 Astro 环境排版…'
+            else message.textContent = revision ? '' : '正在排版…'
             setTimeout(poll, 130)
         } catch {
             // A failed request or a frame still loading is not a shutdown signal.
@@ -284,7 +320,7 @@ async function draw() {
             try {
                 const { html, files } = await render(current)
                 if (!pending || pending.file === current.file) {
-                    Object.assign(page, { html, files, error:'', revision:page.revision + 1 })
+                    Object.assign(page, { html, files, error:'', keep:current.keep, revision:page.revision + 1 })
                 }
             } catch (e) { page.error = '本次预览未更新。' + shortError(e) }
         }
@@ -351,7 +387,7 @@ iframe{position:absolute;inset:0;border:0;width:100%;height:100%}output{position
         }
         return reply(200, JSON.stringify({ revision:page.revision, sync:page.sync, position:page.position,
             html:action === 'status/' + page.revision ? undefined : page.html,
-            error:page.error, close:closing }), 'application/json')
+            keep:page.keep, error:page.error, close:closing }), 'application/json')
     }
     const resource = page.files.get(url)
     if (!resource) return reply(404)

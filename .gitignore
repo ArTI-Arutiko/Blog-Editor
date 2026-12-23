@@ -2,6 +2,19 @@
 # Only the project files below are public by default.
 /*
 !/.gitignore
+!/.gitattributes
+!/Mods/
+/Mods/*
+!/Mods/README.md
+!/Mods/ArTI-Blog.eft/
+/Mods/ArTI-Blog.eft/*
+!/Mods/ArTI-Blog.eft/format.py
+!/Mods/ArTI-Blog.eft/manifest.json
+!/Mods/ArTI-Blog.eft/manifest.sig
+/ModKeys/
+/InstalledMods/
+*.pem
+*.key
 !/README.md
 !/requirements.txt
 !/settings.example.json
@@ -23,6 +36,7 @@
 /tests/*
 !/tests/__init__.py
 !/tests/gui_self_test.py
+!/tests/gui_extensions.py
 !/tests/isolated_gui.py
 !/tests/test_preview_retry.mjs
 !/tests/test_*.py
@@ -31,6 +45,9 @@
 !/packaging/requirements.txt
 /docs/*
 !/docs/batch.md
+!/docs/preview.md
+!/docs/preview-example.html
+!/docs/mod-api.md
 /维护日志/*
 !/维护日志/*.md
 

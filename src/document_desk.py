@@ -7,14 +7,17 @@ import blog_preview
 import document_save
 import shortcuts
 
-from editor_theme import BG, CONTROL, HOVER, MUTED, PANEL, TEXT
-from engine.core import split_document, markdown_files
+from editor_theme import CONTROL, HOVER, TEXT
+from engine.core import split_document
+from article_checks import articles
 from body_editor import MODES
 from format_toolbar import tooltip
 
 
 def recent(editor, root):
     if editor.settings.data.get('reading_project') != editor.settings.data.get('project'):
+        return {}
+    if editor.settings.data.get('reading_dir', 'src/content') != editor.settings.data.get('article_dir', 'src/content'):
         return {}
     locations = editor.settings.data.get('reading_positions', {})
     if not isinstance(locations, dict):
@@ -31,7 +34,7 @@ def quick_open(editor, parent, root, open_path, hidden=False):
     """Filter on article titles and paths without loading article bodies into the UI."""
     positions = recent(editor, root)
     rows = []
-    for path in (root.rglob('*.md') if hidden else markdown_files(root)):
+    for path in articles(root, hidden=hidden):
         if path.suffix.lower() != '.md' or path.resolve() != path:
             continue
         try:
@@ -52,7 +55,7 @@ def quick_open(editor, parent, root, open_path, hidden=False):
     query = tk.StringVar(dialog)
     entry = ttk.Entry(box, textvariable=query, width=60)
     entry.pack(fill='x')
-    hint = ttk.Label(box, foreground=MUTED)
+    hint = ttk.Label(box, style='Muted.TLabel')
     hint.pack(fill='x', pady=7)
     tree = ttk.Treeview(box, columns=('title','path'), show='headings', height=13, selectmode='browse')
     tree.heading('title', text='文章标题')
@@ -130,7 +133,7 @@ class DocumentDesk:
         self.actions = ttk.Frame(editor.route)
         self.actions.pack(side='right')
         for label, action in (('＋', editor.pick_document), ('快速打开', self.search),
-                              ('工具 ▾', self.menu), ('博客预览', self.preview), ('专注', self.focus_mode),
+                              ('工具 ▾', self.menu), ('预览', self.preview), ('专注', self.focus_mode),
                               ('×', self.close)):
             button = ttk.Button(self.actions, style='Format.TButton', text=label, command=action, width=0)
             button.pack(side='left', padx=2)
@@ -140,11 +143,6 @@ class DocumentDesk:
                 self.focus_button = button
             if label in ('＋', '×'):
                 tooltip(button, '打开或新建文档' if label == '＋' else '关闭当前标签页')
-        style = ttk.Style(editor)
-        style.configure('Docs.TNotebook', background=BG, borderwidth=0)
-        style.configure('Docs.TNotebook.Tab', background=PANEL, foreground=MUTED, padding=(10, 4))
-        style.map('Docs.TNotebook.Tab', background=[('selected', HOVER), ('active', CONTROL)],
-                  foreground=[('selected', TEXT)])
         self.book = ttk.Notebook(editor.navigation, style='Docs.TNotebook')
         self.book.pack(fill='both', expand=True)
         self.book.bind('<<NotebookTabChanged>>', self.switched)
@@ -165,7 +163,7 @@ class DocumentDesk:
         self.popup = menu = tk.Menu(self.menu_button, tearoff=False, background=CONTROL, foreground=TEXT,
                        activebackground=HOVER, activeforeground='white')
         menu.add_command(label='新建文章', command=app.new_document, accelerator=app.shortcut_keys['新建文章'])
-        drafts = document_save.pending_drafts(self.root) - self.pages.keys()
+        drafts = document_save.pending_drafts(self.root, app.document_context.project) - self.pages.keys()
         if drafts:
             recover = tk.Menu(menu, tearoff=False, background=CONTROL, foreground=TEXT,
                               activebackground=HOVER, activeforeground='white')
@@ -237,6 +235,7 @@ class DocumentDesk:
             positions[name] = position
         try:
             app.settings.save(reading_positions=positions, recent_documents=list(positions),
+                              reading_dir=app.settings.data.get('article_dir', 'src/content'),
                               reading_project=app.settings.data.get('project'))
         except (OSError, ValueError):
             app.save_state.configure(text='未保存阅读位置')

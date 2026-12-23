@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "arti.blog",
+  "name": "博客处理工具",
+  "version": "1.0.0",
+  "author": "Editor",
+  "api_version": 1,
+  "editor_version": ">=0.2,<1.0",
+  "description": "原有 WP 文章处理、数据生成、发布及修复操作。",
+  "license": "MIT",
+  "integrity": {
+    "algorithm": "SHA256",
+    "files": {
+      "format.py": "afdd25226e7fa2fda385e478780ed534eb0b8357b585851f1fc4770f8dcd5a0f"
+    }
+  },
+  "dependencies": "*"
+}

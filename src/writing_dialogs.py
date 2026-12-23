@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk, font, messagebox
 
 from body_editor import html_ranges
-from editor_theme import BORDER, PANEL, MUTED, TEXT
+from editor_theme import BORDER, PANEL, TEXT, tree_ink
 from writing_markup import TEMPLATES, COMMAND
 
 
@@ -22,7 +22,7 @@ class Dialog:
         self.area.pack(fill='both', expand=True)
         self.footer = ttk.Frame(self.area)
         self.footer.pack(side='bottom', fill='x', pady=(10, 0))
-        self.status = ttk.Label(self.area, foreground=MUTED)
+        self.status = ttk.Label(self.area, style='Muted.TLabel')
         self.status.pack(side='bottom', fill='x', pady=(7, 0))
         win.protocol('WM_DELETE_WINDOW', self.close)
         win.bind('<Escape>', self.close)
@@ -44,7 +44,7 @@ class TemplateDialog(Dialog):
         self.templates = tools.saved_templates()
         self.current = None
         ttk.Label(self.area, text='在空段落输入 / 和模板名，按 Enter 插入。').pack(anchor='w')
-        ttk.Label(self.area, foreground=MUTED,
+        ttk.Label(self.area, style='Muted.TLabel',
                   text='{n} 根据上方三级标题自动编号    {cursor} 指定插入后光标的位置').pack(anchor='w', pady=5)
         body = ttk.Frame(self.area)
         body.pack(fill='both', expand=True, pady=6)
@@ -199,7 +199,7 @@ class TableDialog(Dialog):
         self.pixels = [tree.column(i, 'width') for i in range(len(self.table.widths))]
         for i, row in enumerate(self.table.rows):
             tree.insert('', 'end', iid=str(i), values=row, tags=('header',) if i == 0 else ())
-        tree.tag_configure('header', foreground='#51d8ae')
+        tree.tag_configure('header', foreground=tree_ink(tree, '#51d8ae'))
         self.select()
 
     def select(self):

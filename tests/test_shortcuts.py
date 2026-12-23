@@ -6,6 +6,26 @@ import shortcuts
 
 
 class ShortcutTests(unittest.TestCase):
+    def test_mod_editor_upgrade_respects_prior_bindings(self):
+        action = shortcuts.OPEN_MOD_EDITOR
+        keys = shortcuts.load_keys({}, ())
+        self.assertEqual(shortcuts.opener_label(keys, action), '(Ctrl + M)')
+        self.assertEqual(shortcuts.opener_label(keys), '(Ctrl + E)')
+        old = {'shortcuts': {'另存为': 'ctrl+m'}}
+        keys = shortcuts.load_keys(old, ())
+        self.assertEqual(keys['另存为'], 'Ctrl+M')
+        self.assertEqual(shortcuts.opener_label(keys, action), '(未设置)')
+        self.assertEqual(shortcuts.load_keys({}, ('Ctrl+M',))[action], '')
+        self.assertEqual(shortcuts.load_keys({'shortcuts': {action: ''}}, ())[action], '')
+        saved = {'shortcuts': {action: 'alt+ctrl+shift+right'}}
+        self.assertEqual(shortcuts.opener_label(shortcuts.load_keys(saved, ()), action),
+                         '(Ctrl + Alt + Shift + Right)')
+
+    def test_ctrl_m_distinct_from_enter(self):
+        for code, symbol, state, expected in ((77, 'm', 4, 'Ctrl+M'), (13, 'Return', 0, 'Enter')):
+            event = SimpleNamespace(keycode=code, keysym=symbol, state=state, char='\r')
+            self.assertEqual(shortcuts.chord(event), expected)
+
     def test_open_editor_upgrade_and_display(self):
         action = shortcuts.OPEN_EDITOR
         old = {name: key for name, key in shortcuts.DEFAULTS.items() if name != action}
@@ -63,10 +83,12 @@ class ShortcutTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Windows shortcuts')
     def test_only_exact_current_bindings_are_protected(self):
         from foreground_keys import combinations, CTRL, ALT, SHIFT
-        values = ['Ctrl+Alt+Left', 'Ctrl+Alt+L', 'Ctrl+L', 'Shift+Enter', 'Enter', '', 'F12']
+        values = ['Ctrl+Alt+Left', 'Ctrl+Alt+L', 'Ctrl+L', 'Shift+Enter', 'Enter', '', 'F12', 'Ctrl+M']
         keys = combinations(values, shortcuts.DEFAULT_BLACKLIST)
         self.assertNotIn(0x25, keys)
         self.assertEqual(keys[ord('L')], {CTRL})
+        self.assertEqual(keys[ord('M')], {CTRL})
+        self.assertNotIn(ord('M'), combinations(values, ['Ctrl+M']))
         self.assertNotIn(CTRL | ALT, keys[ord('L')])
         self.assertEqual(keys[13], {0, SHIFT})
         self.assertEqual(keys[0x7b], {0})

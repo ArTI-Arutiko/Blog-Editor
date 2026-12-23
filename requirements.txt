@@ -6,3 +6,5 @@ matplotlib>=3.9,<4
 numpy>=2.1,<3
 Pillow>=11,<13
 Pygments>=2.17,<3
+cryptography>=44,<49
+packaging>=24,<27

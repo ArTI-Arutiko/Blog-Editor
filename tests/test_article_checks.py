@@ -61,6 +61,20 @@ class CheckTests(unittest.TestCase):
                   '#### 过程\n$ x^2 $\n$ \\frac{1} $\n$$x\n~~~python\n#### 答案\n')
         self.assertEqual({issue.line for issue in self.check(source)}, {1, 4, 9, 10, 11})
 
+    def test_pages_directory_routes_and_project_root_exclusions(self):
+        pages = self.project / 'pages'
+        pages.mkdir()
+        target = pages / 'hello.md'
+        target.touch()
+        index = LocalLinks(self.project, pages)
+        for url in ('hello.md', '/pages/hello.md', '/hello.md', '/hello/'):
+            self.assertEqual(index.target(pages / 'index.md', url), target)
+        for skip in ('.git', '_editor_backups', 'node_modules'):
+            folder = self.project / skip
+            folder.mkdir()
+            (folder / 'skip.md').touch()
+        self.assertEqual(set(articles(self.project, hidden=True)), {target, self.doc})
+
     def test_paths_do_not_leave_configured_root(self):
         for name in ('../../outside.png', '%2e%2e/%2e%2e/test.png', '/../../test.png'):
             with self.assertRaises(ValueError):

@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import tkinter as tk
+import writing_extensions as extensions
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import quote
 
@@ -27,7 +28,7 @@ def row_of(index):
 class WritingTools:
     commands = {
         **{f'h{i}': f'标题 {i}' for i in range(1, 7)},
-        'code': '代码块', 'math': '独立公式', 'image': '插入图片',
+        'code': '代码块', 'math': '独立公式', 'image': '插入图片', 'file': '插入附件',
         'table': '表格', 'ul': '无序列表', 'ol': '有序列表', 'todo': '待办事项',
         'quote': '引用', 'line': '分隔线', 'templates': '管理模板',
     }
@@ -271,6 +272,8 @@ class WritingTools:
         t = self.text
         self.hide()
         definitions = {**self.commands, **{name: '模板' for name in self.saved_templates()}}
+        for item in extensions.items(self.editor, 'template') + extensions.items(self.editor, 'command'):
+            definitions[item['name']] = item['label'] + ' · ' + item['owner']
         choices = [key for key, name in definitions.items() if query in key or query in name]
         box = t.bbox('insert')
         if not choices or not box:
@@ -327,6 +330,13 @@ class WritingTools:
         a, b, prefix = self.target(self.typed)
         self.hide()
         t.focus_set()
+        for item in extensions.items(self.editor, 'template') + extensions.items(self.editor, 'command'):
+            if key != item['name']:
+                continue
+            if item['kind'] == 'command':
+                return extensions.command(self.editor, item, a, b, prefix)
+            value, offset = expand(item['value'], t.get('1.0', a))
+            return t.change(a, b, prefix + value, len(prefix) + offset)
         if key == 'templates':
             if self.typed:
                 t.change(a, b, '')
@@ -344,17 +354,13 @@ class WritingTools:
         templates = self.saved_templates()
         if key in templates:
             value, offset = expand(templates[key], t.get('1.0', a))
-        elif key == 'image':
-            file = filedialog.askopenfilename(parent=self.editor, title='插入图片',
-                filetypes=[('图片', '*.png *.jpg *.jpeg *.gif *.webp *.bmp *.avif *.tif *.tiff')])
-            if not file:
-                return 'break'
-            try:
-                value = t.assets.add(Path(file))
-            except (ValueError, OSError) as error:
-                messagebox.showerror('无法插入图片', str(error), parent=self.editor)
-                return 'break'
-            offset = len(value)
+        elif key in ('image', 'file'):
+            filters = [('图片', '*.png *.jpg *.jpeg *.gif *.webp *.bmp *.avif *.tif *.tiff')] if key == 'image' else []
+            files = filedialog.askopenfilenames(parent=self.editor, title=self.commands[key],
+                                                 filetypes=filters + [('所有文件', '*.*')])
+            if files:
+                t.import_files(map(Path, files), 'picker', lambda text: t.change(a, b, prefix + text))
+            return 'break'
         else:
             content = {'code': '\x60\x60\x60\n{cursor}\n\x60\x60\x60', 'quote': '> ', 'line': '---\n\n',
                        **{f'h{i}': '#' * i + ' ' for i in range(1, 7)},
@@ -416,7 +422,7 @@ class WritingTools:
             bar = self.bar = tk.Frame(t, bg=BORDER, bd=0, padx=1, pady=1)
             for name in ('粗体', '斜体', '下划线', '中划线', '清除格式'):
                 picture = icon(bar, name, round(17*self.editor.ui_scale))
-                button = ttk.Button(bar, image=picture, takefocus=False,
+                button = ttk.Button(bar, image=picture, style='Format.TButton', takefocus=False,
                                     command=lambda n=name: self.format(n))
                 button.picture = picture
                 button.pack(side='left')
@@ -443,7 +449,12 @@ class WritingTools:
             if target and target.strip():
                 target = quote(target.strip(), safe='/:?@#=,;+$!%&')
                 label = re.sub(r'([\\\[\]])', r'\\\1', label)
-                t.change(left, right, f'[{label}]({target})')
+                try:
+                    text = extensions.asset_override(self.editor, 'link.markup', f'[{label}]({target})',
+                                                     label=label, url=target, file=None)
+                    t.change(left, right, text)
+                except (ValueError, OSError) as error:
+                    messagebox.showerror('无法插入链接', str(error), parent=self.editor)
             t.focus_set()
 
     def brush(self):

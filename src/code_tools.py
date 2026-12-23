@@ -2,7 +2,7 @@
 import re
 import tkinter as tk
 from tkinter import ttk
-from editor_theme import CONTROL, HOVER, MUTED, TEXT
+from editor_theme import CONTROL, HOVER, MUTED, TEXT, readable
 
 TITLE = re.compile(r"""(?<!\S)title=(?:"([^"\n]*)"|'([^'\n]*)')""")
 HIGHLIGHTS = re.compile(r'(?<!\S)\{(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)\}')
@@ -42,7 +42,8 @@ class CodeTools:
         self.text = text
         self.bars = []
         self.collapsed = set()
-        text.tag_configure('code_mark', background='#253529')
+        mark = '#253529' if readable('#ffffff', text.code_bg) == '#ffffff' else '#d3f4d9'
+        text.tag_configure('code_mark', background=mark)
         text.tag_lower('code_mark', 'sel')
         text.tag_configure('code_fold', elide=True)
         text.bind('<KeyPress>', self.pair, add='+')
@@ -177,7 +178,7 @@ class CodeTools:
             field.insert(0, value)
             field.grid(row=i,column=1,pady=5,sticky='ew')
             fields.append(field)
-        hint = ttk.Label(box,text='高亮行示例  1,3-5,9',foreground=MUTED)
+        hint = ttk.Label(box,text='高亮行示例  1,3-5,9',style='Muted.TLabel')
         hint.grid(row=3,columnspan=2,pady=6)
 
         def save(*_):

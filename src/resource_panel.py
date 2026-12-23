@@ -5,15 +5,15 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP
 from urllib.parse import quote, unquote, urlsplit
 
 from PIL import Image, ImageOps, ImageTk
 
 from article_checks import FILE, IMAGE, READ_ERRORS, asset_dir, jump_to, references
-from editor_theme import MUTED, PANEL
-from engine.core import split_document
+from editor_theme import MUTED, PANEL, tree_ink
+from engine.core import split_markdown
 
 
 DOCUMENT = '文档'
@@ -66,6 +66,39 @@ def inventory(project, data, body, kind, staged):
             and (kind != IMAGE or path.suffix.lower() in PICTURE_SUFFIXES)]
 
 
+def plain_inventory(assets, body, kind, staged):
+    """Include references from all folders, plus unused files in the chosen one."""
+    rows = defaultdict(list)
+    downloads = kind == FILE
+    for ref in references(body):
+        if (ref.kind == IMAGE) == downloads:
+            continue
+        try:
+            path = assets.resolve(ref.url, downloads)
+            if downloads and path.suffix.casefold() in ('.md', '.mdx') and path not in staged:
+                continue
+            rows[path].append(ref.line)
+        except READ_ERRORS:
+            continue
+    files = {path: path for path in rows if path.is_file()}
+    folder = assets.selected_directory(downloads)
+    if folder and folder.is_dir():
+        with os.scandir(folder) as entries:
+            for item in entries:
+                if item.name.startswith(('.', '_')) or not item.is_file(follow_symlinks=False):
+                    continue
+                path = Path(item.path)
+                suffix = path.suffix.casefold()
+                if ((kind == IMAGE) == (suffix in PICTURE_SUFFIXES) and
+                        suffix not in ('.md', '.mdx') and path.resolve() == path):
+                    files[path] = path
+    for target, source in staged.items():
+        if target not in files and target.resolve() == target and source.is_file() and not source.is_symlink():
+            files[target] = source
+    return [Resource(path, files[path], tuple(rows[path]), path != files[path])
+            for path in sorted(files, key=_sort_key)]
+
+
 def markup(kind, path):
     name = quote(path.name, safe='')
     if kind == IMAGE:
@@ -105,11 +138,12 @@ class ResourcePanel:
         top = ttk.Frame(self.panel)
         top.pack(fill='x', pady=(0, 6))
         ttk.Button(top, text='刷新', width=0, command=self.refresh).pack(side='right')
-        self.overview = ttk.Label(top, foreground=MUTED)
+        self.folder_button = ttk.Button(top, text='目录…', width=0, command=self.choose_directory)
+        self.overview = ttk.Label(top, style='Muted.TLabel')
         self.overview.pack(side='left', fill='x', expand=True)
         self.goto = ttk.Button(self.panel, text='定位引用', command=self.jump, state='disabled')
         self.goto.pack(side='bottom', fill='x', pady=(4, 0))
-        self.detail = ttk.Label(self.panel, foreground=MUTED, wraplength=round(190*scale))
+        self.detail = ttk.Label(self.panel, style='Muted.TLabel', wraplength=round(190*scale))
         self.detail.pack(side='bottom', fill='x', pady=(6, 0))
         self.detail.bind('<Configure>', lambda e: self.detail.configure(wraplength=max(e.width-4, 50)))
         style = ttk.Style(editor)
@@ -118,8 +152,7 @@ class ResourcePanel:
                                          columns=('status',), style='Media.Treeview')
         tree.column('#0', minwidth=round(40*scale), width=round(150*scale))
         tree.column('status', anchor='center', stretch=False, width=round(60*scale))
-        tree.tag_configure('unused', foreground=MUTED)
-        tree.tag_configure('used', foreground='#acd7c3')
+        self.update_colors()
         self.bar = ttk.Scrollbar(self.panel, command=tree.yview)
         tree.configure(yscrollcommand=self._scrolled)
         self.bar.pack(side='right', fill='y')
@@ -140,6 +173,10 @@ class ResourcePanel:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sidebar-preview')
         self.future = None
         self.panel.bind('<Destroy>', self._close)
+
+    def update_colors(self):
+        self.tree.tag_configure('unused', foreground=tree_ink(self.tree, MUTED))
+        self.tree.tag_configure('used', foreground=tree_ink(self.tree, '#acd7c3'))
 
     def _close(self, event):
         self._cancel()
@@ -166,6 +203,16 @@ class ResourcePanel:
     def refresh(self):
         self.show(self.kind)
 
+    def choose_directory(self):
+        from article_pictures import ImportCancelled
+        try:
+            self.editor.body_editor.assets.choose_directory(self.kind == FILE)
+            self.refresh()
+        except ImportCancelled:
+            pass
+        except READ_ERRORS as error:
+            messagebox.showerror('无法选择资源目录', str(error), parent=self.editor)
+
     def show(self, kind):
         self._cancel()
         active = self._active()
@@ -179,7 +226,7 @@ class ResourcePanel:
         elif not active:
             self.tabs.pack_forget()
         for name, button in self.buttons.items():
-            button.state(['disabled' if name == kind else '!disabled'])
+            button.state(['selected' if name == kind else '!selected'])
         if kind == DOCUMENT:
             self.panel.pack_forget()
             if not self.directory.winfo_manager():
@@ -195,22 +242,28 @@ class ResourcePanel:
         staged = text.assets.staged if kind == IMAGE else getattr(text.assets, 'downloads', {})
         error = ''
         try:
-            data, _, _ = split_document(self.editor.document_front)
-            items = inventory(self.editor.document_context.project, data, text.get('1.0', 'end-1c'),
-                              kind, staged)
+            body = text.get('1.0', 'end-1c')
+            if text.assets.blog:
+                self.folder_button.pack_forget()
+                data, _, _ = split_markdown(self.editor.document_front)
+                items = inventory(self.editor.document_context.project, data, body, kind, staged)
+            else:
+                self.folder_button.pack(side='right', before=self.overview, padx=2)
+                items = plain_inventory(text.assets, body, kind, staged)
         except READ_ERRORS as exc:
             items, error = [], str(exc)
         tree = self.tree
         scroll = tree.yview()[0] if same else 0
         selection = tree.selection() if same else ()
         tree.delete(*tree.get_children())
-        self.rows = {item.target.name: item for item in items}
+        self.rows = {(item.target.name if text.assets.blog else
+                      item.target.relative_to(text.assets.project).as_posix()): item for item in items}
         tree.configure(style='Media.Treeview' if kind == IMAGE else 'Treeview')
         used = 0
         for name, item in self.rows.items():
             used += bool(item.rows)
             status = '已引用' if item.rows else '未引用'
-            tree.insert('', 'end', iid=name, text=name, values=(status,),
+            tree.insert('', 'end', iid=name, text=item.target.name, values=(status,),
                         tags=('used' if item.rows else 'unused',))
         self.overview.configure(text=error or f'{len(items)} 个 · 已引用 {used}')
         tree.yview_moveto(scroll)
@@ -227,7 +280,7 @@ class ResourcePanel:
         if not item:
             info = '拖入正文即可引用，双击可定位。' if self.rows else '当前目录没有可用的' + self.kind
         else:
-            info = item.target.name
+            info = item.target.relative_to(self.editor.document_context.project).as_posix()
             if item.staged:
                 info += ' · 暂存'
             if item.rows:
@@ -263,7 +316,7 @@ class ResourcePanel:
         if document == self.editor.document_path and item.source == Path(path):
             if not item.source.is_file() or item.source.is_symlink():
                 raise ValueError('文件已移动，请刷新资源列表。')
-            return markup(kind, item.target)
+            return self.editor.body_editor.assets.markup(item.target, kind == FILE)
         return None
 
     def _scrolled(self, first, last):

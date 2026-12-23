@@ -1,7 +1,7 @@
 """Keyboard-driven attachment picker owned by the Editor window."""
 import tkinter as tk
 from tkinter import font, ttk
-from editor_theme import BG, DISABLED, TEXT
+from editor_theme import BG, DISABLED, TEXT, tree_ink
 
 
 class AttachmentPicker(tk.Toplevel):
@@ -26,7 +26,7 @@ class AttachmentPicker(tk.Toplevel):
         self.files.pack(fill='both', expand=True)
         self.strike = font.nametofont('TkDefaultFont').copy()
         self.strike.configure(overstrike=True)
-        self.files.tag_configure('used', font=self.strike, foreground=DISABLED)
+        self.files.tag_configure('used', font=self.strike, foreground=tree_ink(self.files, DISABLED))
         self.files.bind('<<TreeviewSelect>>', self.selected)
         self.files.bind('<Double-1>', lambda e: 'break')
         for key, step in [('Up', -1), ('Left', -1), ('Down', 1), ('Right', 1)]:

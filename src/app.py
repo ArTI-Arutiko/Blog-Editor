@@ -11,31 +11,37 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from tkinter import font as tkfont
+from PIL import ImageTk
 from tkinterdnd2 import TkinterDnD, DND_FILES, COPY, REFUSE_DROP
 
-from editor_settings import EditorSettings, display_name, resolve_path, source_for_project, valid_project
-from settings_dialog import browse_project, show_settings
-from engine.core import read, split_document, AttachmentPrompt, BACK, Context, Cancelled, ArticlePrompt, DirectoryPrompt, contained_path
+if __name__ == '__main__' and sys.argv[1:2] == ['--mod-worker']:
+    import mod_worker
+    mod_worker.main(sys.argv[2])
+    raise SystemExit
+
+from mod_panel import ModPanel
+from mod_workspace import ModWorkspace
+from mod_api import stages, uses_native
+from mod_worker import run_mod
+from editor_settings import article_root, EditorSettings, display_name, resolve_path, source_for_project, valid_project
+from settings_dialog import browse_articles, browse_project, show_settings
+from engine.core import read, AttachmentPrompt, BACK, Context, Cancelled, ArticlePrompt, DirectoryPrompt, contained_path
 import shortcuts
 from shortcut_blacklist import show_blacklist
-from editor_theme import BG, BORDER, CONTROL, DISABLED, MUTED, SELECTED, TEXT, apply_theme
+from editor_theme import (BG, BORDER, CONTROL, MUTED, SELECTED, TEXT,
+                          apply_theme, checkbox_images, readable, rounded_surface, tree_ink)
 from body_editor import BodyEditor, MODES
 from document_history import WritingSession
 from document_desk import DocumentDesk, quick_open
 import document_save
 from resource_panel import ResourcePanel
 import writing_tools
+import writing_extensions
 from format_toolbar import formatting_toolbar
 from frontmatter_form import review
 from attachment_picker import AttachmentPicker
 from engine.publishing import PublishPrompt
 from engine.tasks import TASKS, CATEGORIES, PROCESS_OPTIONS, DATA_OPTIONS, process_selection, data_selection, run_task, workflow_steps
-REGIONS = ('WP', 'Note', 'Game', 'World')
-UI_TASKS = dict(CATEGORIES, **{'格式化文档': (
-    '处理文章（图片、元数据、附件）', '提取 Base64 文件', '迁移图片'), '批量处理数据': ('生成数据（目录、题目、信息板）', '发布')})
-TASK_LABELS = {'处理文章（图片、元数据、附件）': '处理文章', '迁移图片': '迁移文件',
-               '生成数据（目录、题目、信息板）': '生成数据',
-               '只生成目录数据': '目录数据', '只生成题目数据': '题目数据', '只生成信息板数据': '信息板数据'}
 
 
 class Editor(TkinterDnD.Tk):
@@ -71,7 +77,7 @@ class Editor(TkinterDnD.Tk):
         style = ttk.Style(self)
         style.theme_use('clam')
         apply_theme(self, style)
-        self.checkbox_images = self.make_checkbox_images()
+        self.checkbox_images = checkbox_images(self)
         off, on, disabled_off, disabled_on = self.checkbox_images
         style.element_create('Large.Checkbutton.indicator', 'image', off,
                              ('disabled', 'selected', disabled_on), ('disabled', disabled_off), ('selected', on))
@@ -111,15 +117,23 @@ class Editor(TkinterDnD.Tk):
         self.blacklist = shortcuts.load_blacklist(self.settings.data)
         self.shortcut_keys = shortcuts.load_keys(self.settings.data, self.blacklist)
         self.open_editor_hint = tk.StringVar(self, value=shortcuts.opener_label(self.shortcut_keys))
+        self.open_mod_hint = tk.StringVar(self, value=shortcuts.opener_label(self.shortcut_keys, shortcuts.OPEN_MOD_EDITOR))
         self.foreground_keys = None
         self.settings_error = None
+        self.article_dir = tk.StringVar(value=self.settings.article_dir)
         self.last_project = self.settings.project
         self.last_source = self.settings.source
         self.project = tk.StringVar(value=str(self.last_project or ''))
         self.source = tk.StringVar(value=str(self.last_source or ''))
         collection = self.settings.data.get('collection')
         self.collection = tk.StringVar(value=collection if collection in ('CTF','DF') else 'CTF')
-        self.task = tk.StringVar(value=next(iter(TASKS)))
+        self.task = tk.StringVar()
+        self.mods = ModWorkspace(self)
+        # Preserve the original blog profile on upgrade without imposing it on new projects.
+        if self.last_project and any(t['owner'] == 'arti.blog' for t in self.mods.catalog['tasks']):
+            self.settings.data.setdefault('frontmatter_mode', 'blog')
+            if (self.last_project / 'src/layouts/WPs/WPSlug.astro').is_file():
+                self.settings.data.setdefault('preview_mode', 'astro')
         self.status = tk.StringVar(value='就绪：选择博客目录和操作，再开始。')
         self.backup = tk.BooleanVar(value=self.settings.flag('backup'))
         self.auto_save = tk.BooleanVar(value=self.settings.flag('auto_save'))
@@ -136,21 +150,25 @@ class Editor(TkinterDnD.Tk):
                 panes.sashpos(0, round(event.width * 0.82))
                 panes.unbind('<Configure>')
         panes.bind('<Configure>', initial_split)
+        # The document desk has its own route and notebook. Mod navigation never
+        # touches either the desk or the permanent home toolbar.
         self.route = route = ttk.Frame(content, padding=12)
-        route.pack(fill='x')
-        self.back_button = ttk.Button(route, text='← 返回', command=self.go_back)
-        self.back_button.pack(side='left')
-        self.breadcrumb = tk.StringVar(value='选择大类')
-        ttk.Label(route, textvariable=self.breadcrumb, font=('Microsoft YaHei UI', 13)).pack(side='left', padx=15)
-        self.settings_button = ttk.Button(route, command=lambda: show_settings(self))
-        self.set_app_name(self.settings.app_name)
-        self.blacklist_button = ttk.Button(route, text='快捷键黑名单', command=lambda: show_blacklist(self))
+        ttk.Button(route, text='← 返回', command=self.go_back).pack(side='left')
+        ttk.Label(route, text='文档编辑器', font=('Microsoft YaHei UI', 13)).pack(side='left', padx=15)
         self.navigation = ttk.Frame(content, padding=(12, 0, 12, 6))
+        self.home = ttk.Frame(content, padding=(12, 10, 12, 8))
+        self.home.pack(fill='both', expand=True)
+        self.create_home_heading()
+        self.mod_panel = ModPanel(self.home, self)
+        self.mod_panel.pack(fill='both', expand=True)
+        self.back_button = self.mod_panel.back
+        self.breadcrumb = self.mod_panel.path
+        self.workspace = self.mod_panel.workspace
         self.navigation_buttons = []
-        self.workspace = ttk.Frame(content)
-        top = ttk.Frame(self.workspace, padding=12)
+        self.tight_workspace = False
+        top = ttk.Frame(self.workspace, padding=(12, 5))
         top.pack(fill='x')
-        ttk.Label(top, text='博客输出目录').grid(row=0, column=0, padx=5)
+        ttk.Label(top, text='项目根目录').grid(row=0, column=0, padx=5)
         self.project_input = ttk.Entry(top, textvariable=self.project)
         self.project_input.grid(row=0, column=1, sticky='ew')
         self.project_button = ttk.Button(top, text='选择目录', command=self.choose_project)
@@ -162,26 +180,34 @@ class Editor(TkinterDnD.Tk):
         self.source_button.grid(row=1, column=2)
         self.path_controls = (self.settings_button, self.blacklist_button, self.project_button, self.source_button,
                               self.project_input, self.source_input)
-        ttk.Label(top, text='文章处理读取 _Prepare；目录和题目数据读取博客正式集合，排除 _ 开头的内容。').grid(row=2, column=1, sticky='w')
+        self.source_hint = ttk.Label(top, text='当前操作从输入父目录下的 _Prepare 读取文件。', style='Muted.TLabel')
+        self.source_hint.grid(row=2, column=1, sticky='w')
         ttk.Label(top, text='处理规则').grid(row=3, column=0)
         self.collection_selector = ttk.Combobox(top, textvariable=self.collection, values=('CTF', 'DF'), state='readonly', width=10)
         self.collection_selector.grid(row=3, column=1, sticky='w', pady=5)
+        self.source_fields = top.grid_slaves(row=1) + top.grid_slaves(row=2)
+        self.collection_fields = top.grid_slaves(row=3)
         self.task_cards = ttk.Frame(top)
-        self.task_cards.grid(row=4, column=0, columnspan=3, sticky='ew', pady=10)
+        self.task_cards.grid(row=4, column=0, columnspan=3, sticky='ew', pady=6)
         ttk.Checkbutton(top, text='写入前备份被修改文件（含图片）', variable=self.backup).grid(row=5, column=1, sticky='w')
         top.columnconfigure(1, weight=1)
         output = ttk.Frame(self.workspace)
         workflow = ttk.Frame(output)
         workflow.pack(fill='x')
-        ttk.Label(workflow, text='执行流程 · 点击步骤查看独立输出').pack(side='left')
+        flow_hint = ttk.Label(workflow, text='执行流程 · 点击步骤查看独立输出')
+        flow_hint.pack(side='left')
         ttk.Button(workflow, text='查看当前步骤', command=self.follow_step).pack(side='right')
+        self.step_picker = ttk.Combobox(workflow, state='readonly')
+        self.step_picker.bind('<<ComboboxSelected>>', lambda _: self.select_step(self.step_picker.current()))
         self.flow = tk.Canvas(output, height=round(82 * self.ui_scale), background=BG, highlightthickness=0)
+        self.flow_cards = {}
         self.flow.pack(fill='x', pady=(5, 0))
         flow_scroll = ttk.Scrollbar(output, orient='horizontal', command=self.flow.xview)
         flow_scroll.pack(fill='x')
         self.flow.configure(xscrollcommand=flow_scroll.set)
         self.log_title = tk.StringVar(value='步骤输出')
-        ttk.Label(output, textvariable=self.log_title).pack(anchor='w', pady=(6, 4))
+        log_label = ttk.Label(output, textvariable=self.log_title)
+        log_label.pack(anchor='w', pady=(6, 4))
         self.log = scrolledtext.ScrolledText(output, wrap='word', font=('Microsoft YaHei UI', 10),
             background=BG, foreground=TEXT, insertbackground=TEXT, selectbackground=SELECTED, state='disabled')
         self.log.vbar.destroy()
@@ -189,14 +215,36 @@ class Editor(TkinterDnD.Tk):
         self.log.vbar.pack(side='right', fill='y')
         self.log.configure(yscrollcommand=self.log.vbar.set)
         self.undo_button = ttk.Button(self.log.frame, text='回溯', command=self.undo_attachment)
+
+        def fit_workflow(event):
+            # Keep the log and its undo button accessible when the toolbar wraps.
+            full_height = (workflow.winfo_reqheight() + self.flow.winfo_reqheight()
+                           + flow_scroll.winfo_reqheight() + log_label.winfo_reqheight() + 15)
+            compact = event.height < full_height + self.undo_button.winfo_reqheight() + 12
+            if compact == bool(self.step_picker.winfo_manager()):
+                return
+            if compact:
+                for item in (flow_hint, self.flow, flow_scroll, log_label):
+                    item.pack_forget()
+                self.step_picker.pack(side='left', fill='x', expand=True, padx=(0, 6))
+                self.update_step_picker()
+            else:
+                self.step_picker.pack_forget()
+                flow_hint.pack(side='left')
+                self.flow.pack(before=self.log.frame, fill='x', pady=(5, 0))
+                flow_scroll.pack(before=self.log.frame, fill='x')
+                log_label.pack(before=self.log.frame, anchor='w', pady=(6, 4))
+
+        output.bind('<Configure>', fit_workflow)
         self.bind_class('EditorShortcut', '<KeyPress>', self.route_shortcut)
         if sys.platform == 'win32':
             from native_ime_font import focus_input
             self.bind_all('<FocusIn>', focus_input, add='+')
         self.bind_all('<Map>', self.install_shortcut, add='+')
-        bottom = ttk.Frame(self.workspace, padding=12)
+        bottom = ttk.Frame(self.workspace, padding=(12, 5))
         bottom.pack(side='bottom', fill='x')
-        ttk.Label(bottom, text='回车发送，必填项不能为空。目录提示时可拖入一个文件夹，验证通过后自动提交。').pack(anchor='w')
+        input_hint = ttk.Label(bottom, text='回车发送，必填项不能为空。目录提示时可拖入一个文件夹，验证通过后自动提交。')
+        input_hint.pack(anchor='w')
         row = ttk.Frame(bottom)
         row.pack(fill='x', pady=5)
         self.input = ttk.Entry(row)
@@ -211,6 +259,32 @@ class Editor(TkinterDnD.Tk):
         self.start_button.pack(side='left', padx=4)
         ttk.Label(bottom, textvariable=self.status).pack(anchor='w')
         output.pack(fill='both', expand=True, padx=12)
+
+        def fit_controls(event):
+            # Reserve room for the path fields, task cards, input and at least one line of log.
+            tight = event.height < 12 * self.undo_button.winfo_reqheight()
+            if tight == self.tight_workspace:
+                return
+            self.tight_workspace = tight
+            pad = 0 if tight else 5
+            for frame in (top, bottom):
+                frame.configure(padding=(12, pad))
+            for button in (self.project_button, self.source_button, *row.winfo_children()):
+                if isinstance(button, ttk.Button):
+                    button.configure(padding=(6, 1 if tight else 6))
+            for field in (self.source_input, self.collection_selector):
+                field.grid_configure(pady=pad)
+            self.mods.show_fields()
+            self.task_cards.grid_configure(pady=1 if tight else 6)
+            for button in self.task_buttons.values():
+                button.pack_configure(ipady=4 if tight else 14)
+            row.pack_configure(pady=pad)
+            if tight:
+                input_hint.pack_forget()
+            else:
+                input_hint.pack(before=row, anchor='w')
+
+        self.workspace.bind('<Configure>', fit_controls)
         self.directory_pane = sidebar = ttk.Frame(self.sidebar)
         sidebar.pack(fill='both', expand=True)
         ttk.Label(sidebar, text='目录树').pack(anchor='w', pady=(0, 6))
@@ -219,7 +293,9 @@ class Editor(TkinterDnD.Tk):
         self.directory_tree = ttk.Treeview(sidebar, columns=('path',), displaycolumns=(), show='tree', selectmode='browse')
         self.directory_tree.column('#0', width=260)
         self.directory_tree.drag_source_register(1, DND_FILES)
+        self.dragged_article = None
         self.directory_tree.dnd_bind('<<DragInitCmd>>', self.drag_content_file)
+        self.directory_tree.dnd_bind('<<DragEndCmd>>', lambda _: setattr(self, 'dragged_article', None))
         scrollbar = ttk.Scrollbar(sidebar, orient='vertical', command=self.directory_tree.yview)
         scrollbar.pack(side='right', fill='y')
         self.directory_tree.configure(yscrollcommand=scrollbar.set)
@@ -229,11 +305,12 @@ class Editor(TkinterDnD.Tk):
         self.directory_tree.bind('<ButtonRelease-1>', self.fill_tree_directory)
         self.directory_tree.bind('<Double-1>', self.open_tree_directory)
         self.project.trace_add('write', self.refresh_directory_tree)
-        self.task.trace_add('write', self.preview_workflow)
+        self.task.trace_add('write', self.on_task_change)
         self.collection.trace_add('write', self.preview_workflow)
         self.refresh_directory_tree()
         self.log.pack(side='left', fill='both', expand=True)
         self.resources = ResourcePanel(self)
+        self.apply_decoration()
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.show_categories()
         self.after(40, self.poll)
@@ -243,99 +320,150 @@ class Editor(TkinterDnD.Tk):
                 self.foreground_keys = ForegroundKeys(self)
             self.after_idle(self.initialize_project)
 
-    def make_checkbox_images(self):
-        """DPI-scaled checkbox artwork independent of font fallback glyphs."""
-        scale = self.ui_scale
-        size, gap = round(20 * scale), round(4 * scale)
-        stroke = max(1, round(2 * scale))
-        images = []
-        for disabled in (False, True):
-            color = DISABLED if disabled else '#ffffff'
-            for checked in (False, True):
-                icon = tk.PhotoImage(master=self, width=size + gap, height=size + gap)
-                icon.put(color, to=(0, 0, size, stroke))
-                icon.put(color, to=(0, size-stroke, size, size))
-                icon.put(color, to=(0, 0, stroke, size))
-                icon.put(color, to=(size-stroke, 0, size, size))
-                if checked:
-                    points = [(round(x * size), round(y * size)) for x, y in ((.23, .49), (.43, .69), (.78, .28))]
-                    for (x1, y1), (x2, y2) in zip(points, points[1:]):
-                        count = max(abs(x2-x1), abs(y2-y1))
-                        for index in range(count + 1):
-                            x, y = round(x1+(x2-x1)*index/count), round(y1+(y2-y1)*index/count)
-                            icon.put(color, to=(x, y, x+stroke, y+stroke))
-                images.append(icon)
-        return images
-
-    def navigation_page(self, title):
-        if self.page == 'editor':
-            self.settings_button.pack_forget()
-            self.blacklist_button.pack_forget()
-        else:
-            self.blacklist_button.pack(side='right')
-            self.settings_button.pack(side='right', padx=(0, 8))
-        self.workspace.pack_forget()
-        self.navigation.pack(fill='x', expand=False)
-        self.navigation_buttons.clear()
-        for widget in self.navigation.winfo_children():
-            widget.destroy()
-        self.breadcrumb.set(title)
-        self.back_button.configure(state='normal')
-
     def show_categories(self):
-        if not self.finish_documents():
-            self.editor_switch.state(['selected'])
-            return
-        self.body_editor = None
-        self.resources.refresh()
         if self.busy:
             return
-        self.category = None
-        self.region = None
+        leaving_desk = self.page == 'editor'
+        if leaving_desk:
+            if not self.finish_documents():
+                self.editor_switch.state(['selected'])
+                return
+            self.navigation.pack_forget()
+            self.route.pack_forget()
+            for child in self.navigation.winfo_children():
+                child.destroy()
+            self.restore_home_heading()
+            self.home.pack(fill='both', expand=True)
+            self.after_idle(self.layout_mode_heading)
+        self.body_editor = None
+        self.category = self.region = None
         self.page = 'categories'
-        self.navigation_page('选择大类')
-        self.back_button.configure(state='disabled')
-        self.show_category_row()
-        self.refresh_directory_tree()
+        self.display_mod_page()
+        if leaving_desk:
+            self.resources.refresh()
+            self.refresh_directory_tree()
 
-    def show_mode_heading(self, title):
-        self.mode_heading = heading = ttk.Frame(self.navigation)
-        heading.pack(fill='x', pady=(30, 20))
-        heading.columnconfigure(0, weight=1, uniform='side')
-        heading.columnconfigure(2, weight=1, uniform='side')
-        self.mode_title = ttk.Label(heading, text=title, font=('Microsoft YaHei UI', 19))
-        self.mode_title.grid(row=0, column=1)
-        active = self.page == 'editor'
-        self.editor_tools = ttk.Frame(heading)
-        self.editor_tools.grid(row=0, column=0, sticky='w')
-        switches = ttk.Frame(heading)
-        switches.grid(row=0, column=2, sticky='e', padx=4)
-        self.editor_switch = ttk.Checkbutton(switches, text='文档编辑器',
-            command=self.show_categories if active else self.show_editor)
-        self.editor_switch.state(['selected' if active else '!selected', '!alternate'])
-        self.editor_switch.pack(side='left')
-        self.editor_key_button = ttk.Button(switches, textvariable=self.open_editor_hint,
-            style='Format.TButton', width=0, cursor='hand2', command=lambda: shortcuts.configure_opener(self))
-        self.editor_key_button.pack(side='left', padx=(3, 0))
+    def heading_switch(self, label, action, hint, command, *, selected=False):
+        pair = ttk.Frame(self.mode_heading)
+        switch = ttk.Checkbutton(pair, text=label, command=command)
+        switch.state(['selected' if selected else '!selected', '!alternate'])
+        switch.grid(row=0, column=0, sticky='w')
+        key = ttk.Button(pair, textvariable=hint, style='Format.TButton', width=0, cursor='hand2',
+                         command=lambda: shortcuts.configure_opener(self, action))
+        key.grid(row=0, column=1, padx=(3, 0))
+        return switch, key
+
+    def create_home_heading(self):
+        self.mode_heading = self.home_heading = heading = ttk.Frame(self.home)
+        heading.pack(fill='x', pady=(0, 8))
+        self.editor_tools = self.home_tools = ttk.Frame(heading)
+        self.mods.controls(self.home_tools)
+        self.mod_switch = self.mod_key_button = None
+        if self.mods.store and not self.mods.safe:
+            self.mod_switch, self.mod_key_button = self.heading_switch(
+                '模组编辑器', shortcuts.OPEN_MOD_EDITOR, self.open_mod_hint, self.open_mod_editor)
+        self.home_switch, self.home_key = self.heading_switch(
+            '文档编辑器', shortcuts.OPEN_EDITOR, self.open_editor_hint, self.show_editor)
+        self.settings_tools = ttk.Frame(heading)
+        self.settings_button = ttk.Button(self.settings_tools, width=0, command=lambda: show_settings(self))
+        self.set_app_name(self.settings.app_name)
+        self.settings_button.pack(side='left', padx=(0, 8))
+        self.blacklist_button = ttk.Button(self.settings_tools, width=0, text='快捷键黑名单',
+                                           command=lambda: show_blacklist(self))
+        self.blacklist_button.pack(side='left')
+        self.home_controls = tuple(w for w in (
+            *self.home_tools.winfo_children(), self.mod_switch, self.mod_key_button,
+            self.home_switch, self.home_key) if w is not None)
+        self.restore_home_heading()
         heading.bind('<Configure>', self.layout_mode_heading)
+        self.settings_tools.bind('<Configure>', self.layout_mode_heading)
+        self.after_idle(self.layout_mode_heading)
+
+    def restore_home_heading(self):
+        self.mode_heading = self.home_heading
+        self.editor_tools = self.home_tools
+        self.editor_switch, self.editor_key_button = self.home_switch, self.home_key
+        self.editor_switch.state(['!selected', '!alternate'])
+
+    def show_document_heading(self):
+        self.home.pack_forget()
+        self.route.pack(fill='x')
+        self.navigation.pack(fill='both', expand=True)
+        self.mode_heading = heading = ttk.Frame(self.navigation)
+        heading.pack(fill='x', pady=(5, 8))
+        self.mode_title = ttk.Label(heading, text='编辑文档', font=('Microsoft YaHei UI', 19))
+        self.editor_tools = ttk.Frame(heading)
+        self.editor_switch, self.editor_key_button = self.heading_switch(
+            '文档编辑器', shortcuts.OPEN_EDITOR, self.open_editor_hint, self.show_categories, selected=True)
+        heading.bind('<Configure>', self.layout_mode_heading)
+        self.after_idle(self.layout_mode_heading)
+
+    def open_mod_editor(self):
+        popup = self.mods.open_editor()
+        switch = self.mod_switch if self.page != 'editor' else None
+        if switch is not None:
+            switch.state(['selected' if popup else '!selected'])
+            if popup:
+                def closed(event):
+                    if event.widget is popup and switch.winfo_exists():
+                        switch.state(['!selected'])
+                popup.bind('<Destroy>', closed, add='+')
 
     def layout_mode_heading(self, event=None):
         heading = self.mode_heading
-        if not heading.winfo_exists() or not heading.winfo_ismapped():
+        if not heading.winfo_exists() or heading.winfo_width() <= 1:
             return
-        switches = self.editor_switch.master
-        right = switches.winfo_reqwidth() + 8
-        available = heading.winfo_width() - self.mode_title.winfo_reqwidth()
-        # Keep the title centered when possible. Give long shortcuts their own row if needed.
-        left = self.editor_tools.winfo_reqwidth()
-        if self.page != 'editor':
-            symmetric = available >= 2 * right
-            heading.columnconfigure(0, uniform='side' if symmetric else '')
-            heading.columnconfigure(2, uniform='side' if symmetric else '', weight=int(symmetric))
-        if available < left + right:
-            switches.grid(row=1, column=0, columnspan=3)
+        width = heading.winfo_width()
+        gap = round(8 * self.ui_scale)
+
+        def fit_pair(switch, key):
+            # Measure the actual buttons even before their enclosing frame has resized.
+            label, hint = switch.winfo_reqwidth(), key.winfo_reqwidth()
+            if label + 3 + hint > width:
+                key.grid(row=1, column=0, padx=0)
+                return max(label, hint)
+            key.grid(row=0, column=1, padx=(3, 0))
+            return label + 3 + hint
+
+        tools, doc = self.editor_tools, self.editor_switch.master
+        left = tools.winfo_reqwidth()
+        right = fit_pair(self.editor_switch, self.editor_key_button)
+        if heading is self.home_heading:
+            mod = self.mod_switch.master if self.mod_switch else None
+            middle = fit_pair(self.mod_switch, self.mod_key_button) if mod else 0
+            settings = self.settings_tools
+            options = settings.winfo_reqwidth()
+            heading.columnconfigure(2, weight=1)
+            tools.grid(row=0, column=0, sticky='w')
+            if left + middle + right + options + 3 * gap <= width:
+                if mod:
+                    mod.grid(row=0, column=1, columnspan=1, sticky='w', padx=gap, pady=0)
+                doc.grid(row=0, column=2, columnspan=1, sticky='w', pady=0)
+                settings.grid(row=0, column=3, columnspan=1, sticky='e', pady=0)
+            else:
+                # Only the available width and the permanent controls affect this layout.
+                separate = left + options + gap > width
+                settings.grid(row=int(separate), column=0 if separate else 3,
+                              columnspan=4 if separate else 1, sticky='e', pady=(gap if separate else 0, 0))
+                row = 1 + int(separate)
+                paired = mod and middle + right + gap <= width
+                if mod:
+                    mod.grid(row=row, column=0, columnspan=2 if paired else 4, sticky='w', padx=0, pady=(gap, 0))
+                doc.grid(row=row + int(bool(mod and not paired)), column=2 if paired else 0,
+                         columnspan=2 if paired else 4, sticky='e', pady=(gap, 0))
+            return
+
+        heading.columnconfigure(1, weight=1)
+        split = left + right + gap > width
+        tools.grid(row=0, column=0, columnspan=3 if split else 1, sticky='w')
+        doc.grid(row=int(split), column=0 if split else 2, columnspan=3 if split else 1,
+                 sticky='e', pady=(gap if split else 0, 0))
+        title = self.mode_title.winfo_reqwidth() + 2 * gap
+        if left + title + right <= width:
+            delta = left - right if 2 * max(left, right) + title <= width else 0
+            self.mode_title.grid(row=0, column=1, padx=(gap + max(-delta, 0), gap + max(delta, 0)))
         else:
-            switches.grid(row=0, column=2, columnspan=1)
+            self.mode_title.grid_remove()
 
     def show_editor(self, quick=False, *, new=False):
         if self.busy or self.page == 'editor':
@@ -348,8 +476,7 @@ class Editor(TkinterDnD.Tk):
         self.save_settings()
         self.page = 'editor'
         self.refresh_directory_tree()
-        self.navigation_page('文档编辑器')
-        self.show_mode_heading('编辑文档')
+        self.show_document_heading()
         self.document_path = None
         if new:
             self.new_document()
@@ -362,16 +489,16 @@ class Editor(TkinterDnD.Tk):
         if self.page != 'editor':
             self.show_editor(new=True)
             return
-        root = Path(self.project.get()) / 'src/content'
+        root = self.article_root
         recovering = path is not None
         if not recovering:
-            path = document_save.new_path(root, self.desk.pages if self.desk else ())
+            path = document_save.new_path(root, self.desk.pages if self.desk else (), project=Path(self.project.get()))
         self.edit_body(root, path, untitled=True)
         if recovering:
             self.writing.restore_draft()
 
     def pick_document(self, quick=False):
-        root = Path(self.project.get()) / 'src/content'
+        root = self.article_root
         dialog = tk.Toplevel(self)
         dialog.withdraw()
         dialog.title('选择文档')
@@ -415,7 +542,7 @@ class Editor(TkinterDnD.Tk):
 
         def check(path):
             if path.resolve() != path or not path.is_relative_to(root):
-                raise ValueError('请选择 src/content 内的普通目录或文件')
+                raise ValueError('请选择文章目录内的普通目录或文件')
 
             if not show_hidden.get() and any(part.startswith('_') for part in path.relative_to(root).parts):
                 raise ValueError('文档和文件夹名称不能以下划线开头')
@@ -424,7 +551,8 @@ class Editor(TkinterDnD.Tk):
             nonlocal folder
             check(path)
             entries = sorted((item for item in path.iterdir()
-                              if (show_hidden.get() or not item.name.startswith('_')) and not item.is_symlink() and not item.is_junction()
+                              if item.name.casefold() not in ('.git', 'node_modules', '_editor_backups')
+                              and (show_hidden.get() or not item.name.startswith('_')) and not item.is_symlink() and not item.is_junction()
                               and (item.is_dir() or item.is_file() and item.suffix.lower() == '.md')),
                              key=lambda item: (not item.is_dir(), item.name.casefold()))
             folder = path
@@ -453,12 +581,12 @@ class Editor(TkinterDnD.Tk):
             tree.see(target)
             return 'break'
 
-        def opened(path):
+        def opened(path, *, created=False):
             dialog.destroy()
             if self.desk and path in self.desk.pages:
                 self.desk.activate(path)
             else:
-                self.edit_body(root, path)
+                self.edit_body(root, path, created=created)
 
         def open_path(path):
             check(path)
@@ -497,7 +625,7 @@ class Editor(TkinterDnD.Tk):
             else:
                 if path.exists():
                     raise ValueError('同名文件已存在')
-                review(self, dialog, root, path, opened, new=True)
+                review(self, dialog, root, path, lambda p: opened(p, created=True), new=True)
                 return
             open_path(path)
 
@@ -557,7 +685,7 @@ class Editor(TkinterDnD.Tk):
         path = Path(path)
         if (not path.is_relative_to(root) or path.resolve() != path or not path.is_file()
                 or path.suffix.lower() != '.md'):
-            messagebox.showerror('无法打开', '请选择博客 content 目录内的 Markdown 文件。', parent=self)
+            messagebox.showerror('无法打开', '请选择文章目录内的 Markdown 文件。', parent=self)
             return
 
         def opened(target):
@@ -574,25 +702,22 @@ class Editor(TkinterDnD.Tk):
         else:
             review(self, self, root, path, opened, opening=True)
 
-    def edit_body(self, root, path, *, untitled=False):
-        self.navigation.pack_configure(fill='both', expand=True)
-        self.mode_heading.pack_configure(pady=(5, 8))
+    def edit_body(self, root, path, *, untitled=False, created=False):
         if not self.desk:
             self.desk = DocumentDesk(self, root)
             tools = self.editor_tools
             ttk.Button(tools, text='文章信息', command=self.edit_front).pack(side='left')
             ttk.Button(tools, text='配置快捷键', command=lambda: self.configure_keys()).pack(side='left', padx=6)
-            self.mode_heading.columnconfigure(0, uniform='', weight=1)
-            self.mode_heading.columnconfigure(2, uniform='', weight=1)
             self.mode_button = ttk.Button(tools, text=MODES[0], command=lambda:
                 self.mode_button.configure(text=self.body_editor.cycle_mode()))
             self.mode_button.pack(side='left')
+            self.after_idle(self.layout_mode_heading)
         if path in self.desk.pages:
             self.desk.activate(path)
             return
         page = self.desk.create(path)
         self.document_path = path
-        self.document_context = Context(root.parent.parent, lambda _: None, None)
+        self.document_context = Context(Path(self.project.get()), lambda _: None, None, articles=root, use_prepare=False)
         self.mode_button.configure(text=MODES[0])
         page.toolbar = toolbar = ttk.Frame(page)
         toolbar.pack(fill='x', pady=(4,6))
@@ -613,17 +738,24 @@ class Editor(TkinterDnD.Tk):
         tools = writing_tools.install(self)
         footer = ttk.Frame(page)
         footer.pack(side='bottom', fill='x')
-        ttk.Label(footer, textvariable=tools.stats, foreground=MUTED).pack(side='left')
+        ttk.Label(footer, textvariable=tools.stats, style='Muted.TLabel').pack(side='left')
         ttk.Button(footer, text='＋ 插入', width=0, style='Format.TButton',
                    command=tools.insert_menu).pack(side='right')
         self.body_editor.pack(fill='both', expand=True)
+        for item in writing_extensions.items(self, 'button'):
+            def invoke(feature=item):
+                text = self.body_editor
+                start, end = text.tag_ranges('sel') or ('insert', 'insert')
+                writing_extensions.command(self, feature, start, end)
+            ttk.Button(footer, text=item['label'], width=0, command=invoke).pack(side='right', padx=3)
         self.desk.ready()
+        writing_extensions.notify(self, 'on_new' if untitled or created else 'on_open')
 
     def load_body(self, path, *, original=None):
         text = self.body_editor
         if original is None:
-            original = document_save.blank_document(path) if self.writing.untitled else read(path)
-        data, front, body = split_document(original)
+            original = document_save.blank_document(path, self) if self.writing.untitled else read(path)
+        data, front, body = document_save.split_editor_document(original, self.desk.root, path, self)
         text.image_dir = str(data.get('imageDir') or '').strip()
         normalized = body.replace('\r\n', '\n')
         if normalized != text.get('1.0', 'end-1c'):
@@ -654,7 +786,11 @@ class Editor(TkinterDnD.Tk):
     def save_body(self):
         if self.writing.untitled:
             return self.save_as()
+        if not writing_extensions.notify(self, 'before_save'):
+            return False
         saved = self.writing.save()
+        if saved:
+            writing_extensions.notify(self, 'after_save')
         if saved and self.desk:
             self.desk.label()
             self.resources.refresh()
@@ -672,6 +808,9 @@ class Editor(TkinterDnD.Tk):
         return self.leave_document()
 
     def edit_front(self):
+        if self.settings.data.get('frontmatter_mode') == 'off':
+            messagebox.showinfo('文章信息', '已关闭 Frontmatter，请直接在正文中编辑。', parent=self)
+            return
         if self.writing.untitled:
             self.save_as()
             return
@@ -679,11 +818,16 @@ class Editor(TkinterDnD.Tk):
                 '文章信息', '先将正文写入源文件，再打开文章信息？', parent=self, default=messagebox.CANCEL):
             return
         if self.save_body():
-            review(self, self, self.document_context.project / 'src/content',
-                   self.document_path, self.load_body)
+            review(self, self, self.article_root,
+                   self.document_path, self.load_body, editing=True)
 
     def leave_document(self):
         text = getattr(self, 'body_editor', None)
+        if text is not None and not writing_extensions.notify(self, 'before_close'):
+            if not messagebox.askyesno('关闭前检查未通过',
+                    '模组未允许关闭此文章。要仅这一次跳过检查吗？\n未保存的修改仍会单独询问。',
+                    parent=self, default=messagebox.NO):
+                return False
         if text is None or not text.edit_modified():
             return True
         self.writing.cancel()
@@ -701,63 +845,35 @@ class Editor(TkinterDnD.Tk):
             return False
         return True
 
-    def show_category_row(self, *, compact=False):
-        if not compact:
-            self.show_mode_heading('选择要进行的操作')
-        row = ttk.Frame(self.navigation)
-        row.pack(fill='x')
-        for column, category in enumerate(CATEGORIES):
-            row.columnconfigure(column, weight=1, uniform='category')
-            button = ttk.Button(row, text=category,
-                command=lambda value=category: self.choose_category(value))
-            button.grid(row=0, column=column, sticky='ew', padx=4, ipady=10)
-            self.navigation_buttons.append(button)
-            if category == self.category:
-                button.state(['pressed'])
+    def display_mod_page(self):
+        self.navigation_buttons = self.mod_panel.display(
+            self.mods.menu, self.category, self.region, working=self.page == 'workspace')
 
     def choose_category(self, category):
-        if self.busy or category not in CATEGORIES:
+        if self.busy or category not in self.mods.menu:
             return
         in_workspace = self.page == 'workspace'
         if in_workspace and category == self.category:
             return
         self.category = category
         self.region = None
-        if category == '修复文档':
+        pages = self.mods.menu[category]
+        if None in pages:
             self.show_workspace()
-        elif in_workspace:
-            self.choose_region('WP')
+        elif in_workspace and len(pages) == 1:
+            self.choose_region(next(iter(pages)))
         else:
             self.show_regions()
 
     def show_regions(self):
         self.page = 'regions'
         self.region = None
-        self.navigation_page(self.category + ' / 选择区域')
-        self.show_category_row()
-        self.show_region_row()
-        ttk.Label(self.navigation, text='选择处理区域', font=('Microsoft YaHei UI', 19)).pack(pady=(30, 10))
-        ttk.Label(self.navigation, text='目前仅开放 WP，其余区域暂为空。').pack(pady=10)
-
-    def show_region_row(self):
-        ttk.Separator(self.navigation, orient='horizontal').pack(fill='x', pady=5)
-        row = ttk.Frame(self.navigation)
-        row.pack(fill='x')
-        for column, region in enumerate(REGIONS):
-            row.columnconfigure(column, weight=1, uniform='region')
-            text = region if region == 'WP' else region + '（暂未开放）'
-            button = ttk.Button(row, text=text,
-                command=lambda value=region: self.choose_region(value))
-            button.grid(row=0, column=column, sticky='ew', padx=4, ipady=3)
-            self.navigation_buttons.append(button)
-            if region == self.region:
-                button.state(['pressed'])
+        self.display_mod_page()
 
     def choose_region(self, region):
-        if self.busy or self.category not in ('格式化文档', '批量处理数据'):
+        if self.busy or self.category not in self.mods.menu:
             return
-        if region != 'WP':
-            messagebox.showinfo('暂无内容', region + ' 区域暂未开放。', parent=self)
+        if region not in self.mods.menu[self.category]:
             return
         if self.page == 'workspace' and self.region == region:
             return
@@ -766,24 +882,16 @@ class Editor(TkinterDnD.Tk):
 
     def show_workspace(self):
         self.page = 'workspace'
-        parts = [self.category]
-        if self.region:
-            parts.append(self.region)
-        self.navigation_page(' / '.join(parts))
-        self.show_category_row(compact=True)
-        if self.region:
-            self.show_region_row()
-        self.workspace.pack(fill='both', expand=True)
-        tasks = UI_TASKS[self.category]
+        self.display_mod_page()
+        tasks = tuple(self.mods.tasks())
         self.show_task_buttons(tasks)
         self.task.set(tasks[0])
         self.status.set('选择处理方式后开始；尚未执行任何文件操作。')
-        self.back_button.configure(state='normal')
 
     def go_back(self):
         if self.busy:
             return
-        if self.page == 'workspace' and self.category != '修复文档':
+        if self.page == 'workspace' and self.region:
             self.show_regions()
         else:
             self.show_categories()
@@ -799,15 +907,19 @@ class Editor(TkinterDnD.Tk):
             self.task_cards.columnconfigure(column, weight=1, uniform='task')
             card = ttk.Frame(self.task_cards)
             card.grid(row=0, column=column, sticky='nsew', padx=4)
-            button = ttk.Button(card, text=('取消发布' if self.reverse_publish and TASKS[task] == 'publish' else TASK_LABELS.get(task, task)),
+            descriptor = self.mods.tasks()[task]
+            caption = descriptor['path'].split('/')[-1]
+            if descriptor['native'] == 'publish' and self.reverse_publish:
+                caption = '取消发布'
+            button = ttk.Button(card, text=caption,
                                 command=lambda value=task: self.select_task(value))
-            button.pack(fill='both', expand=True, ipady=14)
+            button.pack(fill='both', expand=True, ipady=4 if self.tight_workspace else 14)
             self.task_buttons[task] = button
-            if TASKS[task] in ('process', 'data', 'publish'):
+            if descriptor['options'] or descriptor['native'] in ('process', 'data', 'publish'):
                 self.config_button = ttk.Button(card, text='配置', width=6, command=lambda value=task: self.configure_process(value))
                 self.config_button.place(relx=1, rely=1, anchor='se', x=-4, y=-4)
                 self.config_buttons.append(self.config_button)
-            if TASKS[task] == 'publish':
+            if descriptor['native'] == 'publish':
                 reverse_button = ttk.Button(card, text='逆', width=3, command=self.toggle_publication)
                 reverse_button.place(relx=0, rely=1, anchor='sw', x=4, y=-4)
                 self.config_buttons.append(reverse_button)
@@ -820,13 +932,18 @@ class Editor(TkinterDnD.Tk):
         self.select_task('发布')
 
     def select_task(self, task):
-        if not self.busy and task in UI_TASKS.get(self.category, ()):
+        if not self.busy and task in self.mods.tasks():
             self.task.set(task)
 
     def configure_process(self, task=None):
         if self.busy:
             return
-        operation = TASKS[task or self.task.get()]
+        if task:
+            self.select_task(task)
+        descriptor = self.mods.current
+        operation = descriptor['native']
+        if not operation:
+            return self.mods.configure(descriptor)
         if operation == 'publish':
             return self.configure_publication()
         is_data = operation == 'data'
@@ -935,8 +1052,8 @@ class Editor(TkinterDnD.Tk):
         area = ttk.Frame(body)
         area.pack(fill='both', expand=True)
         tree = ttk.Treeview(area, show='tree', selectmode='browse', height=14)
-        tree.tag_configure('folder', foreground=MUTED)
-        tree.tag_configure('article', foreground='#ffffff')
+        tree.tag_configure('folder', foreground=tree_ink(tree, MUTED))
+        tree.tag_configure('article', foreground=tree_ink(tree, '#ffffff'))
         tree.column('#0', width=round(540 * self.ui_scale))
         scroll = ttk.Scrollbar(area, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -966,7 +1083,7 @@ class Editor(TkinterDnD.Tk):
         def submit(confirm):
             if confirm and selected and not prompt.reverse:
                 from article_checks import confirm_publish
-                root = Path(self.project.get()) / 'src/content' / prompt.collection
+                root = self.article_root / prompt.collection
                 if not confirm_publish(self, dialog, [root / name for name in sorted(selected)]):
                     return
             self.answers.put(json.dumps([name for name, _ in prompt.articles if name in selected], ensure_ascii=False) if confirm else '')
@@ -991,10 +1108,22 @@ class Editor(TkinterDnD.Tk):
         self.log.see('end')
         self.log.configure(state='disabled')
 
+    def on_task_change(self, *_):
+        previous = self.collection.get()
+        self.mods.select()
+        # A collection change already redraws the task via its variable trace.
+        if self.collection.get() == previous:
+            self.preview_workflow()
+
     def preview_workflow(self, *_):
         if not self.busy:
+            self.mods.show_fields()
             for task, button in self.task_buttons.items():
                 button.state(['pressed'] if task == self.task.get() else ['!pressed'])
+            selected = self.task_buttons.get(self.task.get())
+            for inset in self.config_buttons:
+                active = selected is not None and inset.master is selected.master
+                inset.configure(style='SelectedInset.TButton' if active else 'Inset.TButton')
             try:
                 self.reset_workflow()
             except ValueError:
@@ -1003,35 +1132,60 @@ class Editor(TkinterDnD.Tk):
                 self.selected_step = None
                 self.flow.delete('all')
                 self.log_title.set('请配置当前规则下需要执行的功能')
+                self.update_step_picker()
                 self.log.configure(state='normal')
                 self.log.delete('1.0', 'end')
                 self.log.configure(state='disabled')
 
     def reset_workflow(self):
-        self.steps = [dict(title=title, state='等待', logs=[]) for title in workflow_steps(self.task.get(), self.collection.get(), self.selected_options())]
+        task = self.mods.current
+        if task is None:
+            return
+        defaults = (workflow_steps(self.task.get(), self.collection.get(), self.selected_options())
+                    if uses_native(self.mods.catalog, task) else ())
+        titles = stages(self.mods.catalog, task, defaults)
+        self.steps = [dict(title=title, state='等待', logs=[]) for title in titles]
         self.active_step = None
         self.selected_step = 0
         self.stage_errors = 0
         self.select_step(0)
 
+    def update_step_picker(self):
+        if not self.step_picker.winfo_manager():
+            return
+        self.step_picker.configure(values=[f"{i}  {step['title']} · {step['state']}"
+                                           for i, step in enumerate(self.steps, 1)])
+        if self.selected_step is None:
+            self.step_picker.set(self.log_title.get())
+        else:
+            self.step_picker.current(self.selected_step)
+
     def draw_workflow(self):
+        self.update_step_picker()
         self.flow.delete('all')
         scale = self.ui_scale
+        theme = self.decoration
+        background = theme.get('window.background', BG)
+        card_bg = theme.get('button.background', CONTROL)
+        title_color = readable(theme.get('window.foreground', TEXT), card_bg)
         colors = {'等待': MUTED, '运行中': '#58a6ff', '等待输入': '#e3b341',
                   '完成': '#3fb950', '有错误': '#ff7b72', '失败': '#ff7b72', '已停止': '#e3b341', '未执行': MUTED}
         for index, step in enumerate(self.steps):
             x = 8 + index * 182
-            color = colors[step['state']]
+            color = readable(colors[step['state']], card_bg)
             if index:
-                self.flow.create_line(x - 20, 40, x - 3, 40, fill=MUTED, arrow='last')
+                self.flow.create_line(x - 20, 40, x - 3, 40, fill=readable(MUTED, background), arrow='last')
             tag = f'step{index}'
-            self.flow.create_rectangle(x, 8, x + 160, 72, fill=CONTROL,
-                outline=color if index == self.selected_step else BORDER,
-                width=2 if index == self.selected_step else 1, tags=tag)
+            outline = color if index == self.selected_step else BORDER
+            if outline not in self.flow_cards:
+                card = rounded_surface((round(160 * scale), round(64 * scale)), round(theme.get('flow.radius', 8) * scale),
+                                       card_bg, outline, background, stroke=1 if outline == BORDER else 2)
+                self.flow_cards[outline] = ImageTk.PhotoImage(card, master=self.flow)
+            self.flow.create_image(x, 8, anchor='nw', image=self.flow_cards[outline], tags=tag)
             title = step['title'].split(' / ')[-1]
             if '完整重建' in title:
-                title = '重建目录与题目' if TASKS[self.task.get()] == 'data' else '重建集合数据'
-            self.flow.create_text(x + 10, 24, text=f'{index + 1}  {title}', anchor='w', fill=TEXT,
+                title = '重建目录与题目' if TASKS.get(self.task.get()) == 'data' else '重建集合数据'
+            self.flow.create_text(x + 10, 24, text=f'{index + 1}  {title}', anchor='w', fill=title_color,
                                   width=144, font=('Microsoft YaHei UI', 10), tags=tag)
             self.flow.create_text(x + 10, 54, text='● ' + step['state'], anchor='w', fill=color,
                                   font=('Microsoft YaHei UI', 10), tags=tag)
@@ -1063,7 +1217,11 @@ class Editor(TkinterDnD.Tk):
         following = self.active_step is None or self.selected_step == self.active_step
         if self.active_step is not None:
             self.steps[self.active_step]['state'] = '有错误' if errors > self.stage_errors else '完成'
-        self.active_step = next(i for i, step in enumerate(self.steps) if step['title'] == title)
+        self.active_step = next((i for i, step in enumerate(self.steps)
+                                 if step['title'] == title and step['state'] == '等待'), None)
+        if self.active_step is None:
+            self.active_step = len(self.steps)
+            self.steps.append(dict(title=title, state='等待', logs=[]))
         self.stage_errors = errors
         self.steps[self.active_step]['state'] = '运行中'
         if following:
@@ -1072,6 +1230,8 @@ class Editor(TkinterDnD.Tk):
             self.select_step(self.selected_step)
 
     def append_step_log(self, text):
+        if self.active_step is None and self.steps:
+            self.active_step = 0
         if self.active_step is not None:
             self.steps[self.active_step]['logs'].append(text)
             if self.selected_step == self.active_step:
@@ -1096,7 +1256,7 @@ class Editor(TkinterDnD.Tk):
                 if not valid_project(root):
                     raise ValueError('无效目录')
                 if self.page == 'editor':
-                    root = root / 'src/content'
+                    root = self.article_root
                 if root.is_dir() and (self.page != 'editor' or root.resolve() == root):
                     item = tree.insert('', 'end', text=root.name or str(root), values=(str(root),), open=True)
                     self.load_tree_directories(item, root)
@@ -1126,6 +1286,7 @@ class Editor(TkinterDnD.Tk):
         selected = self.tree_selection()
         if self.page != 'editor' or not selected or not Path(selected).is_file():
             return (REFUSE_DROP, DND_FILES, '')
+        self.dragged_article = Path(selected)
         return (COPY, DND_FILES, (selected,))
 
     def expand_tree_directory(self, _):
@@ -1293,6 +1454,10 @@ class Editor(TkinterDnD.Tk):
         self.input.xview_moveto(1)
         self.input.focus_set()
 
+    def apply_decoration(self):
+        from editor_theme import update_style
+        update_style(self, self.mods.catalog)
+
     def set_app_name(self, value):
         self.app_name = display_name(value)
         self.title(self.app_name)
@@ -1303,13 +1468,31 @@ class Editor(TkinterDnD.Tk):
         self.settings_button.configure(text=caption)
 
     def initialize_project(self):
+        if self.mods.warning:
+            messagebox.showwarning('模组检查', self.mods.warning, parent=self)
         if self.settings.problem:
             messagebox.showwarning('无法读取应用设置',
                 f'{self.settings.path}\n{self.settings.problem}\n\n重新保存时将先备份原配置。', parent=self)
-        if self.require_project() and self.settings.original is None:
+        if self.require_project() and (self.settings.original is None or
+                'source' in self.settings.data or 'collection' in self.settings.data):
             self.save_settings()
 
-    def set_project(self, project, source):
+    @property
+    def article_root(self):
+        return article_root(resolve_path(self.project.get(), self.settings.home), self.article_dir.get())
+
+    def set_project(self, project, source, articles=None):
+        if project != self.last_project:
+            self.settings.switch_writing(project)
+        if articles is not None:
+            self.article_dir.set(articles.relative_to(project).as_posix())
+        elif self.last_project != project:
+            try:
+                article_root(project, self.article_dir.get())
+            except ValueError:
+                self.article_dir.set('')
+        if not self.article_dir.get():
+            self.article_dir.set(article_root(project).relative_to(project).as_posix())
         self.last_project = project
         self.last_source = source
         if self.project.get() != str(project):
@@ -1321,6 +1504,15 @@ class Editor(TkinterDnD.Tk):
         if not valid_project(project):
             return self.choose_project(missing=True)
         self.set_project(project, self.source_for(project))
+        try:
+            self.article_root
+        except ValueError as error:
+            messagebox.showwarning('请重新选择文章目录', str(error), parent=self)
+            folder = browse_articles(self, project)
+            if not folder:
+                return None
+            self.set_project(project, self.source_for(project), folder)
+            self.save_settings(explicit=True)
         return project
 
     def source_for(self, project):
@@ -1329,13 +1521,14 @@ class Editor(TkinterDnD.Tk):
     def save_settings(self, *, explicit=False):
         project = resolve_path(self.project.get(), self.settings.home)
         paths = {}
-        if valid_project(project):
-            paths = self.settings.paths(project, self.source_for(project))
-        elif not explicit:
+        if not valid_project(project) and not explicit:
             return
         try:
+            if valid_project(project):
+                paths = self.settings.project_paths(project, self.article_root)
+            self.mods.capture()
             self.settings.save(**paths, app_name=self.app_name,
-                               collection=self.collection.get(), backup=self.backup.get(),
+                               task_settings=self.mods.configs.copy(), backup=self.backup.get(),
                                auto_save=self.auto_save.get(), shortcut_blacklist=list(self.blacklist),
                                shortcuts=self.shortcut_keys.copy())
             self.settings_error = None
@@ -1410,7 +1603,7 @@ class Editor(TkinterDnD.Tk):
                 if field == 'project':
                     project = Path(selected)
                     if not valid_project(project):
-                        raise ValueError('请拖入包含 package.json 和 src/content 的博客根目录')
+                        raise ValueError('请拖入有效的项目根目录')
                     self.set_project(project, self.source_for(project))
                 else:
                     self.source.set(selected)
@@ -1437,35 +1630,35 @@ class Editor(TkinterDnD.Tk):
     def start(self):
         if self.busy:
             return
-        if (
-            self.page != 'workspace' or self.category not in CATEGORIES
-            or self.task.get() not in UI_TASKS[self.category]
-            or (self.category != '修复文档' and self.region != 'WP')
-        ):
+        task = self.task.get()
+        store = self.mods.store
+        if self.page != 'workspace' or not store or task not in self.mods.tasks():
             return
         project = self.require_project()
         if not project:
             return
-        needs_prepare = TASKS[self.task.get()] not in ('publish', 'test', 'catalog', 'questions') and not (TASKS[self.task.get()] == 'data' and 'boards' not in self.data_options)
-        if TASKS[self.task.get()] == 'publish' and self.auto_publish_data and 'boards' in self.data_options:
-            needs_prepare = True
+        descriptor = self.mods.current
+        needs_prepare = self.mods.needs_prepare()
         if needs_prepare and not self.source.get().strip():
             messagebox.showerror('输入目录为空', '请选择包含 _Prepare 子目录的输入父目录。', parent=self)
             return
-        source = resolve_path(self.source.get(), project) or project
+        source = resolve_path(self.source.get(), project) if needs_prepare else project
+        if not source:
+            messagebox.showerror('输入目录不正确', '请选择有效的输入父目录。', parent=self)
+            return
         if needs_prepare and not (source / '_Prepare').is_dir():
             messagebox.showerror('输入目录不正确', '所选目录下没有 _Prepare 子目录。', parent=self)
             return
-        if not (source / '_Prepare').resolve().is_relative_to(source):
+        if needs_prepare and not (source / '_Prepare').resolve().is_relative_to(source):
             messagebox.showerror('输入目录不正确', '_Prepare 不能链接到输入父目录之外。', parent=self)
             return
         collection = self.collection.get()
         if collection not in ('CTF', 'DF'):
             messagebox.showerror('处理规则不正确', '请选择 CTF 或 DF。', parent=self)
             return
-        task, backup = self.task.get(), self.backup.get()
-        options = self.selected_options()
-        if TASKS[task] in ('process', 'data'):
+        backup = self.backup.get()
+        options = self.selected_options() if descriptor['native'] else self.mods.options(descriptor)
+        if uses_native(self.mods.catalog, descriptor) and descriptor['native'] in ('process', 'data'):
             try:
                 data_selection(options) if TASKS[task] == 'data' else process_selection(options, collection)
             except ValueError as error:
@@ -1478,19 +1671,23 @@ class Editor(TkinterDnD.Tk):
         self.back_button.configure(state='disabled')
         for button in self.task_buttons.values():
             button.state(['disabled'])
-        if self.category in ('格式化文档', '批量处理数据'):
-            for button in self.config_buttons:
-                button.state(['disabled'])
+        for button in self.config_buttons:
+            button.state(['disabled'])
         self.collection_selector.configure(state='disabled')
         self.busy = True
-        for button in self.navigation_buttons:
+        for button in (*self.home_controls, *self.navigation_buttons):
             button.state(['disabled'])
         self.cancelled.clear()
         self.reset_workflow()
         while not self.answers.empty():
             self.answers.get_nowait()
         self.status.set('执行中；若出现输入提示，请在下方输入后发送。')
-        threading.Thread(target=self.run, args=(project, source, collection, task, backup, options), daemon=True).start()
+        configured_input = resolve_path(self.source.get(), project) if descriptor['native'] else None
+        args = (project, source, collection, task, backup, options, self.article_root,
+                store, self.mods.catalog, descriptor, configured_input)
+        # A mod worker needs to observe cancellation and shut down its child
+        # process even if the user closes the GUI during a running task.
+        threading.Thread(target=self.run, args=args, daemon=False).start()
 
     def ask(self, message):
         self.events.put(('prompt', message))
@@ -1501,23 +1698,35 @@ class Editor(TkinterDnD.Tk):
                 pass
         raise Cancelled()
 
-    def run(self, project, source, collection, task, backup, options=None):
-        ctx = Context(project, lambda text: self.events.put(('text', text)),
-                      self.ask, self.cancelled, backup, source=source, collection=collection,
-                      stage=lambda title, errors: self.events.put(('stage', (title, errors))))
+    def run(self, project, source, collection, task, backup, options, articles, store, catalog, descriptor,
+            configured_input=None):
         outcome = '完成'
+        ctx = None
         try:
-            run_task(ctx, task, options)
+            ctx = Context(project, lambda text: self.events.put(('text', text)),
+                          self.ask, self.cancelled, backup, source=source, collection=collection,
+                          articles=articles, use_prepare=uses_native(catalog, descriptor),
+                          stage=lambda title, errors: self.events.put(('stage', (title, errors))))
+            def native():
+                run_task(ctx, task, options)
+
+            folders = store.folders()
+            if store.active() != catalog:
+                raise ValueError('已启用的模组版本发生变化，请重新加载。')
+            if descriptor['native']:
+                fields = {'处理规则': collection, '输入父目录': str(configured_input or ''), '功能': options}
+            else:
+                fields = options
+            run_mod(folders, catalog, descriptor, ctx, fields, native if descriptor['native'] else None)
             status = '处理完成' if not ctx.errors else f'处理完成，存在 {ctx.errors} 项错误，请检查日志'
         except Cancelled:
-            outcome = '已停止'
-            ctx.log('停止', '已停止；已写入的文件不会自动回滚。')
-            status = '已停止'
+            outcome = status = '已停止'
+            self.events.put(('text', '已停止，已写入的文件不会自动回滚。\n'))
         except Exception as error:
             outcome = '失败'
-            ctx.log('错误', str(error))
+            self.events.put(('text', f'[错误] {error}\n'))
             status = '处理失败，请检查日志'
-        self.events.put(('done', (status, outcome, ctx.errors)))
+        self.events.put(('done', (status, outcome, ctx.errors if ctx else 1)))
 
     def store_shortcuts(self, keys, blacklist):
         active = [value for value in keys.values() if value]
@@ -1528,6 +1737,7 @@ class Editor(TkinterDnD.Tk):
         self.settings.save(shortcuts=keys.copy(), shortcut_blacklist=list(blacklist))
         self.shortcut_keys.update(keys)
         self.open_editor_hint.set(shortcuts.opener_label(self.shortcut_keys))
+        self.open_mod_hint.set(shortcuts.opener_label(self.shortcut_keys, shortcuts.OPEN_MOD_EDITOR))
         self.after_idle(self.layout_mode_heading)
         self.blacklist = tuple(blacklist)
         if self.foreground_keys:
@@ -1553,13 +1763,14 @@ class Editor(TkinterDnD.Tk):
         value = shortcuts.chord(event)
         if value in self.blacklist:
             return
-        if (value and value == self.shortcut_keys.get(shortcuts.OPEN_EDITOR)
-                and event.widget.winfo_toplevel() is self and self.grab_current() is None
-                and not self.busy):
-            if self.page != 'editor':
-                self.show_editor()
-            return 'break'
         if value and not self.busy and event.widget.winfo_toplevel() is self and self.grab_current() is None:
+            if value == self.shortcut_keys.get(shortcuts.OPEN_EDITOR):
+                if self.page != 'editor':
+                    self.show_editor()
+                return 'break'
+            if value == self.shortcut_keys.get(shortcuts.OPEN_MOD_EDITOR):
+                self.open_mod_editor()
+                return 'break'
             if value == self.shortcut_keys.get('新建文章'):
                 self.new_document()
                 return 'break'
@@ -1669,16 +1880,15 @@ class Editor(TkinterDnD.Tk):
                 self.busy = False
                 for control in self.path_controls:
                     control.state(['!disabled'])
-                for button in self.navigation_buttons:
+                for button in (*self.home_controls, *self.navigation_buttons):
                     button.state(['!disabled'])
                 self.status.set(status)
                 self.start_button.configure(text='开始', state='normal')
                 self.back_button.configure(state='normal')
                 for button in self.task_buttons.values():
                     button.state(['!disabled'])
-                if self.category in ('格式化文档', '批量处理数据'):
-                    for button in self.config_buttons:
-                        button.state(['!disabled'])
+                for button in self.config_buttons:
+                    button.state(['!disabled'])
                 self.collection_selector.configure(state='readonly')
         self.update_directory_create()
         self.after(40, self.poll)
@@ -1717,7 +1927,7 @@ if __name__ == '__main__':
         if not getattr(sys, 'frozen', False):
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
         from gui_self_test import run
-        run(Editor, REGIONS, UI_TASKS)
+        run(Editor)
     elif '--self-test' in sys.argv:
         assert TASKS and CATEGORIES
         assert callable(run_task)

@@ -37,11 +37,27 @@ def shared_images(ctx, article, files):
     public = ctx.project / 'public'
     urls = {file: '/' + file.relative_to(public).as_posix() for file in files}
     candidates = set()
-    for root in (ctx.project / 'src', ctx.prepare):
-        if root.exists():
-            for file in root.rglob('*'):
-                if file.is_file() and not file.is_symlink() and file.suffix.lower() in ('.md', '.mdx', '.astro', '.html', '.json', '.css', '.ts', '.js'):
-                    candidates.add(file.resolve())
+    pending = [ctx.project / 'src', ctx.prepare, ctx.articles]
+    visited = set()
+    try:
+        while pending:
+            ctx.check()
+            directory = pending.pop()
+            if directory in visited or directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+                continue
+            visited.add(directory)
+            for file in directory.iterdir():
+                if file.name.casefold() in ('.git', 'node_modules', '_editor_backups'):
+                    continue
+                if file.is_symlink() or file.is_junction():
+                    continue
+                if file.is_dir():
+                    pending.append(file)
+                elif file.suffix.lower() in ('.md', '.mdx', '.astro', '.html', '.json', '.css', '.ts', '.js') and file.is_file():
+                    candidates.add(file)
+    except OSError as error:
+        ctx.log('警告', f'无法检查图片引用，本次保留旧图片：{error}')
+        return set(files)
     shared = set()
     for file in candidates:
         ctx.check()

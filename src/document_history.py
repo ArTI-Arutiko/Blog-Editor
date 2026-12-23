@@ -17,8 +17,9 @@ from tkinter import messagebox, ttk
 
 import yaml
 
-from editor_theme import BG, MUTED, PANEL, SELECTED, TEXT
-from engine.core import read, split_document
+from editor_theme import BG, PANEL, SELECTED, TEXT
+from engine.core import read
+from frontmatter_form import metadata_mode, mod_fields, split_source, update_fields
 from engine.formatting import preserve_asset_links
 
 
@@ -51,7 +52,12 @@ class History:
 
     def __init__(self, project, path, *, untitled=False):
         self.project = project
-        key = path_key(path.relative_to(project / 'src/content'))
+        # Keep existing keys so the original collection does not lose its history.
+        legacy = project / 'src/content'
+        if path.is_relative_to(legacy):
+            key = path_key(path.relative_to(legacy))
+        else:
+            key = 'project-' + path_key(path.relative_to(project))
         self.root = (project / '_editor_backups' / 'untitled' / path.stem if untitled else
                      project / '_editor_backups' / 'history' / key)
         self.hashes = {}
@@ -105,9 +111,14 @@ class History:
             stamp = VERSION.fullmatch(entry.name)[1]
             self.check(entry).rename(entry.with_name(stamp + '-keep.md.gz'))
 
+    def resource_key(self, target, legacy):
+        # Keep old snapshots readable while supporting project-relative resources.
+        if target.is_relative_to(legacy):
+            return path_key(target.relative_to(legacy))
+        return 'project-' + path_key(target.relative_to(self.project))
+
     def image_path(self, target):
-        relative = target.relative_to(self.project / 'public/Picture')
-        return self.check(self.root / 'images' / path_key(relative))
+        return self.check(self.root / 'images' / self.resource_key(target, self.project / 'public/Picture'))
 
     def protect(self, target, source):
         # Only keep pictures that may disappear on exit or on explicit deletion.
@@ -135,7 +146,7 @@ class History:
             if not blob.exists():
                 with path.open('rb') as f, atomic_file(blob) as out:
                     shutil.copyfileobj(f, out)
-            index[path_key(target.relative_to(assets.public))] = digest
+            index[self.resource_key(target, assets.public)] = digest
         if index:
             with atomic_file(self.download_index(source)) as out:
                 out.write(json.dumps(index).encode())
@@ -147,7 +158,7 @@ class History:
         index = json.loads(path.read_text(encoding='utf8'))
         result = {}
         for target in assets.references(updated, downloads=True):
-            digest = index.get(path_key(target.relative_to(assets.public)))
+            digest = index.get(self.resource_key(target, assets.public))
             if digest is None:
                 continue
             if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
@@ -173,10 +184,12 @@ class History:
 
     def prepare_restore(self, source, current, assets):
         # Keep the live status, dates and resource directories, even across a publish.
-        old, _, body = split_document(source)
-        live, front, _ = split_document(current)
-        for key in ('imageDir', 'downloadDir'):
-            body = preserve_asset_links(body, key, old.get(key), live.get(key))
+        mode = metadata_mode(assets.editor)
+        old, _, body = split_source(source, mode)
+        live, front, _ = split_source(current, mode)
+        if mode == 'blog':
+            for key in ('imageDir', 'downloadDir'):
+                body = preserve_asset_links(body, key, old.get(key), live.get(key))
         body = body.replace('\r\n', '\n')
         staged = {}
         for target in assets.references(front + body):
@@ -328,6 +341,18 @@ class WritingSession:
         updated = original
         try:
             updated = self.current_document() if self.text.edit_modified() else original
+            new_front = self.editor.document_front
+            reload_text = False
+            if metadata_mode(self.editor) == 'mod':
+                # A document opened without metadata can acquire a literal header
+                # in the text widget. Don't put a second copy above it on save.
+                fields, new_front, _ = split_source(updated, 'mod')
+                checked = mod_fields(self.editor, self.path, fields, 'save')
+                if checked != fields:
+                    updated = update_fields(updated, checked)
+                    new_front = split_source(updated, 'mod')[1]
+                reload_text = ((checked != fields or self.editor.document_front != new_front) and
+                               updated[len(new_front):].replace('\r\n', '\n') != self.text.get('1.0', 'end-1c'))
             if self.source_changed():
                 if updated != original:
                     self.history.checkpoint(updated, 'conflict', assets)
@@ -343,7 +368,12 @@ class WritingSession:
                 self.history.record(original, 'save')
                 assets.save(updated, (wanted, removed))
                 self.editor.document_original = updated
-                self.editor.document_front = split_document(updated)[1]
+                if reload_text:
+                    assets.resolved.clear()
+                    self.editor.load_body(self.path, original=updated)
+                elif new_front != self.editor.document_front:
+                    self.editor.document_front = new_front
+                    assets.resolved.clear()
                 self.text.edit_separator()
             elif self.wrote_draft:
                 self.history.dismiss()
@@ -402,7 +432,7 @@ def show_history(session):
     frame.rowconfigure(1, weight=1)
     ttk.Label(frame, text=f'历史版本   {len(files)}', font=('Microsoft YaHei UI', 12, 'bold')).grid(
         row=0, column=0, sticky='w', pady=(0,10))
-    info = ttk.Label(frame, foreground=MUTED)
+    info = ttk.Label(frame, style='Muted.TLabel')
     info.grid(row=0, column=1, sticky='w', padx=14)
     left = ttk.Frame(frame)
     left.grid(row=1, column=0, sticky='ns')
@@ -431,9 +461,10 @@ def show_history(session):
     tools = ttk.Frame(frame)
     footer = ttk.Frame(frame)
     footer.grid(row=2, columnspan=2, sticky='ew', pady=(12,0))
-    ttk.Label(footer, foreground=MUTED, text='仅恢复正文，保留当前文章信息。核对后点保存写入文件。').pack(side='left')
+    ttk.Label(footer, style='Muted.TLabel', text='仅恢复正文，保留当前文章信息。核对后点保存写入文件。').pack(side='left')
     chosen = None
-    base = split_document(current)[2].replace('\r\n', '\n')
+    mode = metadata_mode(editor)
+    base = split_source(current, mode)[2].replace('\r\n', '\n')
     base_name = '当前编辑区'
     compare = tk.BooleanVar(window, value=False)
     preview.tag_configure('removed', background='#371b21', foreground='#ffacab')
@@ -448,7 +479,7 @@ def show_history(session):
         chosen = None
         try:
             source = recent[i] if i < len(recent) else history.read(files[i-len(recent)])
-            body = split_document(source)[2].replace('\r\n','\n')
+            body = split_source(source, mode)[2].replace('\r\n','\n')
             info.configure(text=f'Markdown 原文   ·   {len(body)} 字符' if files or len(recent)>1 else '首次保存修改后，这里会留下旧版正文。')
             if i and source != current:
                 chosen = source
@@ -495,7 +526,7 @@ def show_history(session):
         i = versions.curselection()[0]
         if i and chosen is None:
             return
-        base = split_document(chosen or current)[2].replace('\r\n', '\n')
+        base = split_source(chosen or current, mode)[2].replace('\r\n', '\n')
         base_name = versions.get(i).strip()
         compare.set(True)
         select()

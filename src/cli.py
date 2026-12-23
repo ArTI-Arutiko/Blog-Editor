@@ -9,6 +9,7 @@ from engine.tasks import TASKS, run_task
 def main():
     parser = argparse.ArgumentParser(description='Editor')
     parser.add_argument('--project', default='.')
+    parser.add_argument('--articles', default='src/content', help='文章目录，相对于项目根目录')
     parser.add_argument('--source', help='输入父目录，实际读取其 _Prepare 子目录；省略时交互询问')
     parser.add_argument('--collection', choices=['CTF', 'DF'], default='CTF')
     parser.add_argument('--task', default='process', choices=list(TASKS.values()))
@@ -27,7 +28,7 @@ def main():
     task = next(label for label, name in TASKS.items() if name == args.task)
     ctx = Context(args.project, lambda text: print(text, end='', flush=True),
                   lambda _: input('> '), backup=not args.no_backup,
-                  source=args.source, collection=args.collection)
+                  source=args.source, collection=args.collection, articles=args.articles)
     try:
         run_task(ctx, task)
         return 1 if ctx.errors else 0

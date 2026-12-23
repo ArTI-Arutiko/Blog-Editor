@@ -30,7 +30,7 @@ def questions(body):
 
 
 def article_data(ctx, collection, mode='both'):
-    root = ctx.project / 'src/content' / collection
+    root = ctx.collection_root(collection)
     if not root.exists():
         raise ValueError(f'{collection} 集合目录不存在，保留旧数据：{root}')
     tree, cache = [], {}

@@ -83,6 +83,20 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(split_document(read(ctf))[0]['status'], 'draft')
         self.assertEqual(self.prompts[0].collection, 'DF')
 
+    def test_custom_articles_drive_publication_and_catalog(self):
+        original = self.file('CTF/a.md')
+        alternate = self.root / 'pages/CTF/b.md'
+        alternate.parent.mkdir(parents=True)
+        alternate.write_bytes(original.read_bytes())
+        self.answer = '["b.md"]'
+        ctx = Context(self.root, self.logs.append, self.ask, articles='pages')
+        run_task(ctx, '发布', {'auto_data': True, 'data': ('catalog',)})
+        self.assertEqual(split_document(read(alternate))[0]['status'], 'published')
+        self.assertEqual(split_document(read(original))[0]['status'], 'draft')
+        catalog = json.loads(read(self.root / 'public/data/CTF/catalog.json'))
+        self.assertEqual([row['key'] for row in catalog], ['b'])
+        self.assertEqual(read(ctx.backup_root / 'pages/CTF/b.md'), read(original))
+
     def test_stale_selection_is_not_overwritten(self):
         file = self.file('CTF/a.md')
         def changed(prompt):

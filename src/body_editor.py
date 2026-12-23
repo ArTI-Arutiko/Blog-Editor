@@ -8,9 +8,9 @@ from urllib.parse import quote, unquote, urlsplit
 from tkinter import font, messagebox, ttk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP
 from bs4 import BeautifulSoup
-from engine.core import contained_path
+from writing_extensions import asset_override
 from article_outline import ArticleOutline, HEADING
-from editor_theme import BG, BORDER, CONTROL, FOCUS, HOVER, MUTED, PANEL, TEXT
+from editor_theme import BG, BORDER, CONTROL, FOCUS, HOVER, MUTED, PANEL, SELECTED, TEXT, readable
 import tkinter as tk
 from tkinter.scrolledtext import ScrolledText
 from functools import lru_cache
@@ -240,7 +240,23 @@ class BodyEditor(ScrolledText):
         self.bind('<MouseWheel>', self.wheel)
         self.setup_scrollbar()
         self.edges = {}
-        self.line_number_font = font.Font(root=self, family="Consolas", size=11)
+        theme = getattr(self.winfo_toplevel(), 'decoration', {})
+        self.code_bg = theme.get('code.background', PANEL)
+        self.number_color = readable(FOCUS, self.code_bg)
+        self.code_radius = theme.get('code.radius', 5)
+        face = theme.get('document.font', 'Microsoft YaHei UI')
+        size = theme.get('document.font_size', 11)
+        code_font = theme.get('code.font', 'Consolas'), theme.get('code.font_size', 11)
+        self.line_number_font = font.Font(root=self, family=code_font[0], size=code_font[1])
+        paper = theme.get('document.background', theme.get('window.background', BG))
+        if theme:
+            ink = theme.get('document.foreground', theme.get('window.foreground', TEXT))
+            selection = theme.get('document.selection', SELECTED)
+            self.configure(font=(face, size), background=paper, foreground=readable(ink, paper),
+                           insertbackground=readable(theme.get('document.caret', '#ffffff'), paper),
+                           selectbackground=selection, selectforeground=readable('#ffffff', selection),
+                           inactiveselectbackground=selection if 'document.selection' in theme else BORDER,
+                           padx=theme.get('document.padding', 12))
         self.code_rows = {}
         self.blocks = []
         self.math_ranges = []
@@ -273,8 +289,11 @@ class BodyEditor(ScrolledText):
         self.configure(spacing1=3, spacing2=3, spacing3=4,
                        relief='flat', borderwidth=0, highlightthickness=1,
                        highlightbackground=BORDER, highlightcolor=HOVER)
-        for level, size in enumerate((22, 19, 17, 15, 13, 12), 1):
-            self.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), spacing1=10, spacing3=6)
+        if 'document.line_spacing' in theme:
+            gap = theme['document.line_spacing']
+            self.configure(spacing1=gap, spacing2=gap, spacing3=gap)
+        for level, point_size in enumerate((22, 19, 17, 15, 13, 12), 1):
+            self.tag_configure(f'h{level}', font=(face, point_size + size - 11, 'bold'), spacing1=10, spacing3=6)
         self.format_fonts = {}
         self.tag_configure('fmt_u', underline=True)
         self.tag_configure('fmt_s', overstrike=True)
@@ -282,11 +301,12 @@ class BodyEditor(ScrolledText):
         self.tag_configure('fmt_sub', offset='-3p')
         for alignment in ALIGNMENTS.values():
             self.tag_configure('align_'+alignment, justify='left' if alignment == 'justify' else alignment)
-        self.tag_configure('paragraph', spacing1='9p')
+        self.tag_configure('paragraph', spacing1=str(theme.get('document.paragraph_spacing', 9))+'p')
         # Tk paints an inline tag's background through the entire line spacing.
         self.tag_configure('inline_paragraph', spacing1='3p')
-        self.tag_configure('code', font=('Consolas', 11), background=PANEL,
-                           foreground=TEXT, lmargin1='36p', lmargin2='49p', rmargin='18p',
+        self.tag_configure('code', font=code_font, background=self.code_bg,
+                           foreground=readable(theme.get('code.foreground', TEXT), self.code_bg),
+                           lmargin1='36p', lmargin2='49p', rmargin='18p',
                            spacing1=2, spacing2=2, spacing3=2, wrap='char')
         self.tag_configure('code_top', spacing1='9p')
         self.tag_configure('code_bottom', spacing3='9p')
@@ -294,12 +314,12 @@ class BodyEditor(ScrolledText):
         self.tag_configure('inline_code', font=('Consolas', 11), background=HOVER, foreground=TEXT)
         self.tag_configure('inline_cjk', font=('Microsoft YaHei UI', 10))
         for name, color in CODE_COLORS.items():
-            self.tag_configure('syntax_'+name, foreground=color)
-        self.tag_configure('marker', foreground=MUTED)
+            self.tag_configure('syntax_'+name, foreground=readable(theme.get('code.'+name, color), self.code_bg))
+        self.tag_configure('marker', foreground=readable(MUTED, paper))
         self.tag_configure('language', font=('Consolas', 10, 'bold'), background=CONTROL,
                            foreground=TEXT, spacing1='5p', spacing3='5p')
         self.tag_configure('gap', font=('Microsoft YaHei UI', 5))
-        self.tag_configure('math', foreground='#91d5ff')
+        self.tag_configure('math', foreground=readable('#91d5ff', paper))
         self.tag_configure('block', justify='center', spacing1=8, spacing3=8)
         self.tag_configure('hidden', elide=True)
         self.tag_raise('sel')
@@ -367,46 +387,65 @@ class BodyEditor(ScrolledText):
         self.drop_line.place(x=8, y=min(bottom,self.winfo_height()-4), relwidth=1, width=-16)
         return COPY
 
+    def file_markup(self, source, origin):
+        editor = self.winfo_toplevel()
+        if not isinstance(source, Path):
+            return self.assets.add(source)
+        path = source.resolve()
+        if not path.is_file():
+            raise ValueError('文件不存在或为目录：' + str(source))
+        if origin == 'drop':
+            markup = editor.resources.drag_markup(source) if hasattr(editor, 'resources') else None
+            if markup:
+                return markup
+        mime = mimetypes.guess_type(path.name)[0] or ''
+        if (path.is_relative_to(editor.document_context.articles)
+                and (getattr(editor, 'dragged_article', None) == path or path.suffix.lower() in ('.md', '.mdx'))):
+            kind = 'link'
+        elif mime.startswith('image/') or path.suffix.lower() in ('.heic','.heif','.avif','.webp','.ico'):
+            kind = 'image'
+        else:
+            kind = 'file'
+        kind = asset_override(editor, 'classify', kind, file=path, filename=path.name, mime=mime, origin=origin)
+        if kind == 'link':
+            relative = Path(relpath(path, editor.document_path.parent)).as_posix()
+            label = re.sub(r'([\\\[\]])', r'\\\1', path.name)
+            url = quote(relative, safe='/')
+            return asset_override(editor, 'link.markup', f'[{label}]({url})', url=url, label=label,
+                                  file=path, filename=path.name)
+        if kind == 'image':
+            return self.assets.add(path)
+        if kind == 'file':
+            return self.assets.add_download(path)
+        raise ValueError('文件分类需要返回 image、file 或 link。')
+
+    def import_files(self, sources, origin, insert):
+        from article_pictures import ImportCancelled
+        staged, downloads = self.assets.staged.copy(), self.assets.downloads.copy()
+        try:
+            markup = '\n\n'.join(self.file_markup(source, origin) for source in sources)
+            insert(markup)
+            return True
+        except (ImportCancelled, OSError, ValueError) as error:
+            self.assets.staged, self.assets.downloads = staged, downloads
+            if not isinstance(error, ImportCancelled):
+                messagebox.showerror('无法插入资源', str(error), parent=self.winfo_toplevel())
+            return False
+
     def drop_files(self, event):
         self.drop_line.place_forget()
-        editor = self.winfo_toplevel()
-        previous = self.assets.downloads.copy()
-        try:
-            if self.pending or not hasattr(self, 'link_lines'):
-                self.render()
-            index = self.source_index(self.drop_index(event))
-            paths = [Path(p) for p in self.tk.splitlist(event.data)]
-            if not paths:
-                return REFUSE_DROP
-            links = []
-            for path in paths:
-                content = editor.document_context.project / 'src/content'
-                resolved = path.resolve()
-                if resolved.is_relative_to(content) and resolved.is_file():
-                    relative = Path(relpath(resolved, editor.document_path.parent)).as_posix()
-                    label = re.sub(r'([\\\[\]])', r'\\\1', resolved.name)
-                    links.append(f'[{label}]({quote(relative, safe="/")})')
-                    continue
-                markup = editor.resources.drag_markup(path) if hasattr(editor, 'resources') else None
-                if markup:
-                    links.append(markup)
-                    continue
-                mime = mimetypes.guess_type(path.name)[0] or ''
-                if mime.startswith('image/') or path.suffix.lower() in ('.heic','.heif','.avif','.webp','.ico'):
-                    links.append(self.assets.add(path))
-                    continue
-                links.append(self.assets.add_download(path))
+        if self.pending or not hasattr(self, 'link_lines'):
+            self.render()
+        index = self.source_index(self.drop_index(event))
+        paths = [Path(p) for p in self.tk.splitlist(event.data)]
+        def insert(markup):
             self.clear_photos()
             before, after = self.get('1.0',index), self.get(index,'end-1c')
             prefix = '\n' * max(0, 2-len(before)+len(before.rstrip('\n'))) if before else ''
             suffix = '\n' * max(0, 2-len(after)+len(after.lstrip('\n')))
-            self.change(index,index,prefix + '\n\n'.join(links) + suffix)
+            self.change(index, index, prefix + markup + suffix)
             self.focus_set()
-            return COPY
-        except (OSError, ValueError) as error:
-            self.assets.downloads = previous
-            messagebox.showerror('无法插入附件', str(error), parent=editor)
-            return REFUSE_DROP
+        return COPY if paths and self.import_files(paths, 'drop', insert) else REFUSE_DROP
 
     def paste_picture(self, event):
         from PIL import ImageGrab, Image
@@ -414,14 +453,13 @@ class BodyEditor(ScrolledText):
             clip = ImageGrab.grabclipboard()
             if isinstance(clip, Image.Image):
                 sources = [clip]
-            elif isinstance(clip, list) and clip and all((mimetypes.guess_type(p)[0] or '').startswith('image/') for p in clip):
-                sources = list(map(Path,clip))
+            elif isinstance(clip, list) and clip:
+                sources = list(map(Path, clip))
             else:
                 return
-            tags = [self.assets.add(source) for source in sources]
-            self.type_text('\n\n'.join(tags))
+            self.import_files(sources, 'clipboard', self.type_text)
         except (OSError, ValueError) as error:
-            messagebox.showerror('无法粘贴图片',str(error),parent=self.winfo_toplevel())
+            messagebox.showerror('无法粘贴资源', str(error), parent=self.winfo_toplevel())
         return 'break'
 
     def setup_scrollbar(self):
@@ -478,7 +516,7 @@ class BodyEditor(ScrolledText):
         border = self.winfo_pixels(self.cget('borderwidth')) + self.winfo_pixels(self.cget('highlightthickness'))
         inset = border + self.winfo_pixels(self.cget('padx'))
         padding = border + self.winfo_pixels(self.cget('pady'))
-        radius = max(5, round(self.winfo_fpixels('5p')))
+        radius = round(self.winfo_fpixels(str(self.code_radius)+'p'))
         margin = self.winfo_pixels(self.tag_cget('code','lmargin1'))
         count = 0
         ascent = self.line_number_font.metrics('ascent')
@@ -525,13 +563,13 @@ class BodyEditor(ScrolledText):
                 if box and box[0] > inset:
                     width = box[0]-inset
                     rows.append((self.code_rows[line], box[1]+box[4]-ascent-top))
-            canvas = item(inset, top, width, bottom-top, PANEL, rows)
+            canvas = item(inset, top, width, bottom-top, self.code_bg, rows)
             if canvas:
                 for number, y in rows:
                     canvas.create_text(width-radius, y, text=number, anchor='ne',
-                                       font=self.line_number_font, fill=FOCUS)
+                                       font=self.line_number_font, fill=self.number_color)
         for line in range(first, last+1):
-            for index,top,color in self.edges.get(line, ()):
+            for index,top,color in (self.edges.get(line, ()) if radius else ()):
                 box = self.dlineinfo(index)
                 if not box:
                     continue
@@ -603,16 +641,12 @@ class BodyEditor(ScrolledText):
         from PIL import Image, ImageOps, ImageTk, ImageDraw, ImageFont
         from picture_resize import column_width, display_width
         editor = self.winfo_toplevel()
-        public = editor.document_context.project / 'public'
         width, explicit = display_width(column_width(self), style)
         try:
             url = urlsplit(src.strip())
             if url.scheme or url.netloc or not url.path:
                 raise ValueError()
-            path = unquote(url.path)
-            if not path.startswith('/'):
-                path = unquote(self.image_dir.rstrip('/')) + '/' + path
-            target = contained_path(public, path.lstrip('/'))
+            target = self.assets.resolve(src)
             if not target.is_file():
                 target = self.assets.staged.get(target, target)
             if not target.is_file():
@@ -1488,8 +1522,8 @@ class BodyEditor(ScrolledText):
                 header = self.mode == 0 or bool(info) or first <= cursor <= last
                 top = first if header else first+1
                 bottom = min(last,len(lines))
-                self.edges.setdefault(top,[]).append((f'{top}.0',True,CONTROL if header else PANEL))
-                self.edges.setdefault(bottom,[]).append((f'{bottom}.end',False,PANEL))
+                self.edges.setdefault(top,[]).append((f'{top}.0',True,CONTROL if header else self.code_bg))
+                self.edges.setdefault(bottom,[]).append((f'{bottom}.end',False,self.code_bg))
                 for number in range(first+1,last):
                     self.code_rows[number] = number-first
                 self.highlight_code(first, info, '\n'.join(lines[first:last-1]))

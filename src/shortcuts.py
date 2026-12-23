@@ -3,12 +3,14 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 OPEN_EDITOR = '打开文档编辑器'
+OPEN_MOD_EDITOR = '打开模组编辑器'
 DEFAULTS = {'正文': 'Ctrl+Alt+0', **{f'标题 {i}': f'Ctrl+Alt+{i}' for i in range(1, 7)},
             '独立公式': 'Ctrl+Alt+F', '行内公式': 'Ctrl+F', '代码块': 'Ctrl+Alt+D',
             '新段落': 'Enter', '换行': 'Shift+Enter', '保存': 'Ctrl+S',
             '撤销': 'Ctrl+Z', '重做': 'Ctrl+Y', OPEN_EDITOR: 'Ctrl+E',
             '快速打开': 'Ctrl+P', '查找与替换': 'Ctrl+H', '专注模式': 'F11',
-            '新建文章': 'Ctrl+N', '另存为': 'Ctrl+Shift+S'}
+            '新建文章': 'Ctrl+N', '另存为': 'Ctrl+Shift+S',
+            OPEN_MOD_EDITOR: 'Ctrl+M'}
 DEFAULT_BLACKLIST = ('Ctrl+Alt+P', 'Ctrl+Alt+Left', 'Ctrl+Alt+Right', 'Ctrl+Alt+L')
 MODIFIERS = ('Ctrl', 'Alt', 'Shift')
 RESERVED = ('Ctrl+C', 'Ctrl+V', 'Ctrl+X', 'Ctrl+A', 'Alt+F4')
@@ -68,8 +70,8 @@ def load_keys(data, blacklist):
     return keys
 
 
-def opener_label(keys):
-    return '(' + (keys[OPEN_EDITOR] or '未设置').replace('+', ' + ') + ')'
+def opener_label(keys, action=OPEN_EDITOR):
+    return '(' + (keys[action] or '未设置').replace('+', ' + ') + ')'
 
 
 def capture_key(event, blacklist, status, accept):
@@ -86,28 +88,28 @@ def capture_key(event, blacklist, status, accept):
     return 'break'
 
 
-def configure_opener(editor):
+def configure_opener(editor, action=OPEN_EDITOR):
     dialog = tk.Toplevel(editor)
     dialog.withdraw()
     dialog.transient(editor)
-    dialog.title('打开文档编辑器 · 快捷键')
+    dialog.title(action + ' · 快捷键')
     dialog.recording_shortcut = True
     frame = ttk.Frame(dialog, padding=16)
     frame.pack(fill='both', expand=True)
     ttk.Label(frame, text='请按下新的快捷键，按 Esc 取消。').pack(anchor='w')
-    status = ttk.Label(frame, text='当前快捷键 ' + editor.open_editor_hint.get(), width=52)
+    status = ttk.Label(frame, text='当前快捷键 ' + opener_label(editor.shortcut_keys, action), width=52)
     status.pack(anchor='w', pady=10)
 
     def apply(value):
         for name, key in editor.shortcut_keys.items():
-            if name != OPEN_EDITOR and key == value:
+            if name != action and key == value:
                 status.configure(text=f'{value} 已用于「{name}」，请换一个组合。')
                 return
         if value in editor.blacklist:
             status.configure(text=f'{value} 已列入快捷键黑名单，请换一个组合。')
             return
         try:
-            editor.store_shortcuts({**editor.shortcut_keys, OPEN_EDITOR: value}, editor.blacklist)
+            editor.store_shortcuts({**editor.shortcut_keys, action: value}, editor.blacklist)
         except (OSError, ValueError) as error:
             messagebox.showerror('无法保存', str(error), parent=dialog)
             return
@@ -119,7 +121,7 @@ def configure_opener(editor):
             return 'break'
         return capture_key(event, editor.blacklist, status, apply)
 
-    ttk.Button(frame, text='恢复默认', command=lambda: apply(DEFAULTS[OPEN_EDITOR])).pack(side='left')
+    ttk.Button(frame, text='恢复默认', command=lambda: apply(DEFAULTS[action])).pack(side='left')
     ttk.Button(frame, text='取消', command=dialog.destroy).pack(side='right')
     dialog.bind('<KeyPress>', capture)
     editor.center_dialog(dialog)

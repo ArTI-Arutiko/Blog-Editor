@@ -1,4 +1,4 @@
-"""Optional live preview. The article is never written into Astro's content tree."""
+"""Browser lifecycle shared by local Markdown, HTML, mod and Astro previews."""
 from pathlib import Path
 import ctypes
 import json
@@ -11,12 +11,14 @@ import sys
 import threading
 import time
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import messagebox
 import webbrowser
 
-from editor_settings import DEFAULT_APP_NAME
-from engine.core import split_document
+from editor_settings import DEFAULT_APP_NAME, resolve_path
+from engine.core import split_markdown
+from html_preview import LocalPreview, test_template
 
 
 def _browsers():
@@ -110,16 +112,30 @@ def _launch(project, app_name=DEFAULT_APP_NAME):
                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
 
-def _snapshot(editor, project):
+def _snapshot(editor, project, *, astro=True):
     text = editor.body_editor
     file = Path(editor.document_path).resolve().relative_to(project)
-    data = split_document(editor.document_front)[0]
-    data.setdefault('title', file.stem)
-    if not isinstance(data.get('tags'), list):
-        data['tags'] = []
-    staged = {Path(target).relative_to(project / 'public').as_posix(): str(temp)
-              for target, temp in text.assets.staged.items()}
-    return dict(body=text.get('1.0', 'end-1c'), file=file.as_posix(), data=data, staged=staged)
+    data = split_markdown(editor.document_front)[0]
+    if astro:
+        data.setdefault('title', file.stem)
+        if not isinstance(data.get('tags'), list):
+            data['tags'] = []
+    root = project / 'public' if astro else project
+    staged = {Path(target).relative_to(root).as_posix(): str(temp)
+              for target, temp in text.assets.staged.items() if Path(target).is_relative_to(root)}
+    resolved = {} if astro else {url: str(path) for (doc, kind, url, _), path in
+                                 getattr(text.assets, 'resolved', {}).items()
+                                 if kind == 'image' and doc == editor.document_path}
+    return dict(body=text.get('1.0', 'end-1c'), file=file.as_posix(), data=data,
+                staged=staged, resolved=resolved, blog=getattr(text.assets, 'blog', astro))
+
+
+def preview_mode(options, project):
+    chosen = options.get('preview_mode')
+    if chosen is None and (project / 'src/layouts/WPs/WPSlug.astro').is_file() and (
+            project / 'astro.config.mjs').is_file():
+        return 'astro'
+    return chosen if chosen in ('astro', 'html', 'mod') else 'default'
 
 
 def _position(text):
@@ -128,12 +144,24 @@ def _position(text):
 
 
 class Preview:
-    """Own one short-lived Node worker and a browser view across editor tabs."""
-    def __init__(self, editor):
+    """Keep one browser view across editor tabs. Only Astro needs Node."""
+    def __init__(self, editor, *, mode='default', template=None, scripts=False):
         self.editor = editor
         self.project = Path(editor.document_context.project).resolve()
-        self.node = _launch(self.project, getattr(editor, 'app_name', DEFAULT_APP_NAME))
+        self.mode = mode
+        options = editor.settings.data
+        self.live = options.get('preview_live') is not False
+        self.sync = options.get('preview_sync') is not False
+        self.keep = options.get('preview_keep_position') is not False
         self.inbox, self.outbox = queue.SimpleQueue(), queue.SimpleQueue()
+        app_name = getattr(editor, 'app_name', DEFAULT_APP_NAME)
+        self.node = self.local = None
+        if mode == 'astro':
+            self.node = _launch(self.project, app_name)
+        else:
+            self.local = LocalPreview(self.project, app_name, self.inbox, template=template,
+                                      scripts=scripts, keep=self.keep)
+            self.inbox.put({'url': self.local.url})
         self.stopped = threading.Event()
         self.page_left = self.dismiss = False
         self.geometry = None
@@ -145,8 +173,9 @@ class Preview:
         self.url = None
         self.job = editor.after(10, self.tick)
         _trace('start')
-        threading.Thread(target=self.read, daemon=True).start()
-        threading.Thread(target=self.write, daemon=True).start()
+        if self.node:
+            threading.Thread(target=self.read, daemon=True).start()
+            threading.Thread(target=self.write, daemon=True).start()
 
     def read(self):
         error = ''
@@ -239,7 +268,8 @@ class Preview:
             # Keep its profile available until the preview session also ends.
             process.wait()
             self.stopped.wait()
-            self.node.wait()
+            if self.node:
+                self.node.wait()
             profile.cleanup()
         threading.Thread(target=cleanup, daemon=True).start()
 
@@ -282,7 +312,7 @@ class Preview:
                     self.page_left = False
                 if 'url' in msg:
                     self.open_browser(msg['url'])
-                if 'position' in msg and self.last and self.last['file'] == Path(app.document_path).relative_to(self.project).as_posix():
+                if self.sync and 'position' in msg and self.last and self.last['file'] == Path(app.document_path).relative_to(self.project).as_posix():
                     top, bottom = text.yview()
                     text.yview_moveto(min(1., max(0., float(msg['position']))) * (1. - bottom + top))
                     self.position = _position(text)
@@ -293,14 +323,26 @@ class Preview:
             packet = {}
             if now >= self.check_at:
                 self.check_at = now + .55
-                draft = _snapshot(app, self.project)
-                if draft != self.last:
-                    packet.update(draft)
-                    self.last = draft
-            current = _position(text)
-            if packet or current != self.position:
+                if self.live or not self.last or self.last['file'] != Path(app.document_path).relative_to(self.project).as_posix():
+                    draft = _snapshot(app, self.project, astro=self.mode == 'astro')
+                    if draft != self.last:
+                        packet.update(draft, keep=self.keep)
+                        self.last = draft
+            current = _position(text) if self.sync else None
+            if self.sync and current != self.position:
                 self.position = packet['position'] = current
-                self.outbox.put(packet)
+            if packet:
+                if self.local:
+                    # Capture this document's identity on Tk before handing work to
+                    # the renderer. A later tab switch must not redirect a callback.
+                    mod = None
+                    if self.mode == 'mod' and 'file' in packet:
+                        mod = SimpleNamespace(settings=app.settings, mods=app.mods,
+                                              document_path=app.document_path, document_front=app.document_front,
+                                              document_context=app.document_context, app_name=app.app_name)
+                    self.local.submit(packet, mod)
+                else:
+                    self.outbox.put(packet)
             self.job = app.after(75, self.tick)
         except (tk.TclError, ValueError, OSError) as error:
             close(app, 'failed ' + type(error).__name__, dismiss=False)
@@ -310,6 +352,8 @@ class Preview:
         self.dismiss = dismiss
         self.stopped.set()
         self.outbox.put(None)
+        if self.local:
+            self.local.stop(dismiss)
         if self.job is not None:
             self.editor.after_cancel(self.job)
         if self.geometry:
@@ -317,6 +361,8 @@ class Preview:
             self.editor.geometry(geometry)
             if state == 'zoomed':
                 self.editor.state(state)
+        if not self.node:
+            return
         # Closing stdin shuts the worker even when the main program exits.
         def reap():
             try:
@@ -341,8 +387,10 @@ def toggle(editor):
     elif getattr(editor, 'body_editor', None):
         try:
             project = Path(editor.document_context.project).resolve()
+            options = editor.settings.data
+            mode = preview_mode(options, project)
             trusted = getattr(editor, '_preview_trusted', set())
-            if project not in trusted:
+            if mode == 'astro' and project not in trusted:
                 if not messagebox.askyesno('信任此博客的预览配置？',
                         f'博客目录\n{project}\n\n预览会运行这里的 Astro 配置和插件。'
                         '编辑器只把草稿传给本机预览，不会保存或发布文章。'
@@ -350,7 +398,19 @@ def toggle(editor):
                         parent=editor, default=messagebox.NO):
                     return
                 editor._preview_trusted = trusted | {project}
-            editor.blog_preview = Preview(editor)
+            template, scripts = None, False
+            if mode == 'html':
+                template = resolve_path(options.get('preview_template'), project)
+                if not template:
+                    raise ValueError('请先在设置中选择 HTML 模板。')
+                test_template(template)
+                if options.get('preview_scripts') is True:
+                    scripts = messagebox.askyesno(
+                        '允许此模板运行脚本？',
+                        f'{template}\n\n脚本可以读取预览中的文章。请确认你信任模板及其引用的本地脚本。'
+                        '\n选择“否”仍可预览，所有模板脚本会停用。',
+                        parent=editor, default=messagebox.NO)
+            editor.blog_preview = Preview(editor, mode=mode, template=template, scripts=scripts)
         except (OSError, ValueError) as error:
             _trace('startup failed ' + type(error).__name__)
             messagebox.showerror('博客预览', str(error), parent=editor)

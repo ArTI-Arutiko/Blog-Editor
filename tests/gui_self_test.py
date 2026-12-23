@@ -11,6 +11,12 @@ from editor_theme import BG
 from engine.core import AttachmentPrompt, BACK, read, split_document
 from engine.tasks import CATEGORIES
 
+UI_TASKS = {
+    '格式化文档': ('处理文章（图片、元数据、附件）', '提取 Base64 文件', '迁移图片'),
+    '批量处理数据': ('生成数据（目录、题目、信息板）', '发布'),
+    '修复文档': CATEGORIES['修复文档'],
+}
+
 
 def check_new_article(app, content, press):
     """Use the actual hotkeys, tab and form. Only substitute the native path chooser."""
@@ -148,8 +154,309 @@ def check_app_name(app):
     assert app.title() == 'Editor' and EditorSettings(app.settings.home).app_name == 'Editor'
 
 
-def run(Editor, REGIONS, UI_TASKS):
-    app = Editor(visible=False)
+def check_empty_menu(app):
+    assert not app.mods.menu and app.mods.current is None
+    assert not app.navigation_buttons and not app.task_buttons and not app.task.get()
+    assert not app.breadcrumb.get()
+    assert not app.mod_panel.pack_slaves()
+    assert not app.mod_panel.pack_propagate()
+    assert ttk.Style(app).lookup(app.mod_panel.cget('style'), 'background') != BG
+    assert not app.navigation.winfo_manager()
+    assert app.editor_switch.winfo_exists()
+    app.choose_category('格式化文档')
+    app.choose_region('WP')
+    app.start()
+    assert app.page == 'categories' and not app.busy and app.category is None
+
+
+def install_test_preset(store):
+    """Install a fixture in the test's temporary home, independent of the user's Mods."""
+    from mod_dialogs import _create
+    from mod_store import update_hashes
+    from mod_worker import trial
+
+    folder = _create(store.mods, 'arti.blog')
+    (folder / 'format.py').write_text("""def register(editor):
+    editor.category('格式化文档').page('WP').native('process').native('extract-base64').native('migrate-images')
+    editor.category('批量处理数据').page('WP').native('data').native('publish')
+    editor.category('修复文档').native('svg').native('quotes').native('test')
+""", encoding='utf8')
+    update_hashes(folder)
+    store.add(['arti.blog'], trial, lambda info: info['id'] == 'arti.blog')
+
+
+def check_header(app):
+    """All four actions, settings and both remapping buttons must fit."""
+    app.update()
+    heading = app.mode_heading
+    widgets = [*app.home_controls, app.settings_button, app.blacklist_button]
+    boxes = []
+    for widget in widgets:
+        assert widget.winfo_ismapped(), widget
+        x = widget.winfo_rootx() - heading.winfo_rootx()
+        y = widget.winfo_rooty() - heading.winfo_rooty()
+        w, h = widget.winfo_width(), widget.winfo_height()
+        rect = (x, y, x+w, y+h)
+        assert w >= widget.winfo_reqwidth() and h >= widget.winfo_reqheight(), (widget, rect)
+        assert 0 <= x and x+w <= heading.winfo_width(), (widget, rect, heading.winfo_width())
+        assert 0 <= y and y+h <= heading.winfo_height(), (widget, rect, heading.winfo_height())
+        for a, b, c, d in boxes:
+            assert x+w <= a or x >= c or y+h <= b or y >= d, (rect, boxes)
+        boxes.append(rect)
+
+
+def check_mod_switching(app):
+    """Catch transient unmapping as well as a different position after a switch."""
+    app.update()
+    panel, tree = app.mod_panel, app.directory_tree
+    root = tree.get_children()[0]
+    tree.item(root, open=True)
+    tree.selection_set(root)
+    tree.focus(root)
+    app.update()
+    static = (app.home_heading, *app.home_controls, app.settings_button, app.blacklist_button,
+              panel, tree, *panel.categories.buttons.values())
+    def positions():
+        return [(w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height()) for w in static]
+
+    before, split = positions(), app.panes.sashpos(0)
+    changes = []
+    bindings = [(w, event, w.bind(event, lambda e: changes.append((str(e.widget), e.type)), add='+'))
+                for w in static for event in ('<Unmap>', '<Destroy>', '<Configure>')]
+
+    def stable():
+        app.update()
+        assert positions() == before and not changes, changes
+        assert app.panes.sashpos(0) == split
+        assert tree.selection() == (root,) and tree.focus() == root and tree.item(root, 'open')
+        assert all(w.winfo_ismapped() for w in static)
+
+    try:
+        panel.categories.buttons['格式化文档'].invoke()
+        stable()
+        wp = panel.regions.buttons['WP']
+        wp.invoke()
+        stable()
+        assert app.workspace.master is panel and app.workspace.winfo_ismapped()
+        # Square children must not cover the panel corners when a page opens.
+        assert panel.menu.winfo_x() > 0 and panel.menu.winfo_y() > 0
+        assert app.workspace.winfo_y() + app.workspace.winfo_height() < panel.winfo_height()
+        if app.flow.winfo_ismapped():
+            # Click the card's background, away from both lines of text.
+            card = app.flow.find_withtag('step1')[0]
+            assert app.flow.type(card) == 'image'
+            x, y, right, bottom = app.flow.bbox(card)
+            if right <= app.flow.winfo_width():
+                app.flow.event_generate('<Button-1>', x=right - round(8 * app.ui_scale),
+                                        y=(y + bottom) // 2)
+                assert app.selected_step == 1
+                app.select_step(0)
+                stable()
+        for name in ['批量处理数据', '格式化文档'] * 3:
+            panel.categories.buttons[name].invoke()
+            stable()
+            assert panel.regions.buttons['WP'] is wp
+            assert app.category == name and app.task.get() == UI_TASKS[name][0]
+        panel.categories.buttons['修复文档'].invoke()
+        stable()
+        assert not panel.regions.winfo_ismapped()
+        panel.categories.buttons['批量处理数据'].invoke()
+        stable()
+        for page in ('regions', 'categories'):
+            app.back_button.invoke()
+            stable()
+            assert app.page == page
+    finally:
+        for widget, event, binding in bindings:
+            widget.unbind(event, binding)
+
+
+def check_mod_opener(app, press):
+    import shortcuts
+
+    def record():
+        app.mod_key_button.invoke()
+        app.update()
+        dialog = app.grab_current()
+        assert dialog.title() == '打开模组编辑器 · 快捷键'
+        return dialog
+
+    def close_editor():
+        dialog = app.grab_current()
+        assert dialog.title() == '模组编辑器' and app.mod_switch.instate(['selected'])
+        press(dialog, '<Control-m>')
+        assert app.grab_current() is dialog
+        press(dialog, '<Escape>')
+        assert app.grab_current() is None and app.mod_switch.instate(['!selected'])
+
+    assert app.mod_key_button.cget('text') == '(Ctrl + M)'
+    press(app, '<Control-m>')
+    close_editor()
+    app.mod_switch.invoke()
+    close_editor()
+    dialog = record()
+    for key in ('<Control-e>', '<Control-Alt-p>'):
+        press(dialog, key)
+        assert app.grab_current() is dialog
+    press(dialog, '<Control-Alt-Shift-Right>')
+    assert app.grab_current() is None and app.open_editor_hint.get() == '(Ctrl + E)'
+    assert app.mod_key_button.cget('text') == '(Ctrl + Alt + Shift + Right)'
+    saved = EditorSettings(app.settings.home).data
+    assert saved['shortcuts'][shortcuts.OPEN_MOD_EDITOR] == 'Ctrl+Alt+Shift+Right'
+    press(app, '<Control-m>')
+    assert app.grab_current() is None
+    press(app, '<Control-Alt-Shift-Right>')
+    close_editor()
+
+    original = app.geometry()
+    split = app.panes.sashpos(0)
+    app.geometry(f'{round(1500*app.ui_scale)}x{app.winfo_height()}+10000+10000')
+    app.update()
+    for width in (1300, 720, 480, 330, 240, 1300):
+        app.panes.sashpos(0, round(width * app.ui_scale))
+        check_header(app)
+    app.geometry(original)
+    app.update()
+    app.panes.sashpos(0, split)
+    dialog = record()
+    next(w for w in dialog.winfo_children()[0].winfo_children()
+         if isinstance(w, ttk.Button) and w.cget('text') == '恢复默认').invoke()
+    check_header(app)
+    assert app.mod_key_button.cget('text') == '(Ctrl + M)'
+
+
+def check_mods(app, content, press):
+    """Also exercise the windowed executable's own Python worker without a console."""
+    from mod_dialogs import _create
+    from mod_store import generate_key, sign, update_hashes
+    from unittest.mock import patch
+    import time
+
+    store = app.mods.store
+    project = content.parent.parent
+
+    def wait(dialog):
+        deadline = time.monotonic() + 50
+        while dialog.running and time.monotonic() < deadline:
+            app.update()
+            time.sleep(.02)
+        app.update()
+        assert not dialog.running and not errors, errors
+
+    def manage(title, selected, expected):
+        app.update()
+        fixed = (*app.home_controls, app.mod_panel, app.settings_button, app.blacklist_button)
+        before = [w.winfo_geometry() for w in fixed]
+        buttons = {b.cget('text'): b for b in app.editor_tools.winfo_children()}
+        assert {'添加 Mods', '删除 Mods'} <= buttons.keys()
+        assert app.mod_switch.cget('text') == '模组编辑器'
+        buttons[title].invoke()
+        popup = app.grab_current()
+        wait(popup)
+        assert popup.title() == title
+        if title == '删除 Mods':
+            assert not popup.checked
+            for mid in selected:
+                popup.toggle(mid)
+        else:
+            assert set(popup.rows) == set(selected)
+        assert popup.checked == set(selected)
+        with patch('mod_dialogs._confirm_changes', return_value=True) as confirmation:
+            popup.apply()
+            wait(popup)
+            assert set(confirmation.call_args.args[3]) == set(expected)
+            assert not popup.rows
+        popup.close()
+        app.update()
+        assert all(w.winfo_ismapped() for w in fixed)
+        assert before == [w.winfo_geometry() for w in fixed]
+
+    folder = _create(store.mods, 'test.count')
+    key = project / 'temporary.pem'
+    generate_key(key)
+    sign(folder, key)
+    app.mods.refresh()
+    check_empty_menu(app)
+    errors = []
+    with patch('mod_dialogs._confirm', return_value=True), \
+         patch('mod_dialogs.messagebox.showerror', side_effect=lambda *a, **kw: errors.append(a)):
+        manage('添加 Mods', ['test.count'], ['test.count'])
+    assert list(app.mods.menu) == ['我的工具']
+    check_mod_opener(app, press)
+    pages = project / 'pages'
+    pages.mkdir()
+    (pages / '文档.md').write_text('# Hello', encoding='utf8')
+    app.set_project(project, None, pages)
+    app.choose_category('我的工具')
+    check_header(app)
+    app.choose_region('test.count')
+    check_header(app)
+    assert not app.collection_selector.winfo_ismapped() and not app.source_input.winfo_ismapped()
+    app.config_button.invoke()
+    app.update()
+    popup = app.grab_current()
+    assert popup.title().endswith('统计文章 · 配置')
+    popup.destroy()
+    # A broken edit must have no effect on the installed copy.
+    (folder / 'format.py').write_text('raise RuntimeError("wrong copy")', encoding='utf8')
+    app.start_button.invoke()
+    assert app.busy
+    assert app.mod_switch.instate(['disabled']) and app.editor_switch.instate(['disabled'])
+    deadline = time.monotonic() + 45
+    while app.busy and time.monotonic() < deadline:
+        app.update()
+        time.sleep(.02)
+    assert not app.busy
+    assert app.mod_switch.instate(['!disabled']) and app.editor_switch.instate(['!disabled'])
+    log = app.log.get('1.0', 'end')
+    assert '1 篇 .md 文章' in log, log
+    assert app.settings.data['article_dir'] == 'pages'
+    assert 'source' not in app.settings.data and 'collection' not in app.settings.data
+    app.show_categories()
+    addon = _create(store.mods, 'test.extra')
+    manifest = addon / 'manifest.json'
+    data = json.loads(manifest.read_text(encoding='utf8'))
+    data['dependencies'] = {'test.count': '*'}
+    manifest.write_text(json.dumps(data), encoding='utf8')
+    update_hashes(addon)
+    with patch('mod_dialogs._confirm', return_value=True), \
+         patch('mod_dialogs.messagebox.showerror', side_effect=lambda *a, **kw: errors.append(a)):
+        manage('添加 Mods', ['test.extra'], ['test.extra'])
+        assert set(app.mods.menu['我的工具']) == {'test.extra', 'test.count'}
+        manage('删除 Mods', ['test.count'], ['test.count', 'test.extra'])
+    check_empty_menu(app)
+    assert not store.installed()
+    assert folder.exists() and addon.exists()
+    store.rollback()
+    assert len(store.installed()) == 2
+    store.disable()
+    app.mods.refresh()
+    check_empty_menu(app)
+    home = project / 'test-home'
+    home.mkdir()
+    app.settings = EditorSettings(home)
+    install_test_preset(app.mods.store)
+    app.mods.refresh()
+    app.set_project(project, None, content)
+    check_mod_switching(app)
+    app.choose_category('格式化文档')
+    app.choose_region('WP')
+    original = app.task.get()
+    app.collection.set('DF')
+    app.source.set(str(content))
+    app.select_task('提取 Base64 文件')
+    assert app.collection.get() == 'CTF' and not app.source.get()
+    app.select_task(original)
+    assert app.collection.get() == 'DF' and Path(app.source.get()) == content
+    app.save_settings()
+    assert app.settings.data['task_settings']['process']['source'] == 'src/content'
+    app.show_categories()
+
+
+def run(Editor):
+    import tempfile
+    temporary = tempfile.TemporaryDirectory()
+    app = Editor(visible=False, settings=EditorSettings(Path(temporary.name)))
 
     def press(widget, sequence):
         # Tk routes generated key events to the focused widget.
@@ -168,10 +475,8 @@ def run(Editor, REGIONS, UI_TASKS):
         app.update()
 
     try:
-        assert app.page == 'categories'
-        import tempfile
-        with tempfile.TemporaryDirectory() as temp:
-            app.settings = EditorSettings(Path(temp))
+        check_empty_menu(app)
+        with temporary as temp:
             (Path(temp) / 'package.json').write_text('{}', encoding='utf8')
             content = Path(temp).resolve() / 'src/content'
             content.mkdir(parents=True)
@@ -182,6 +487,7 @@ def run(Editor, REGIONS, UI_TASKS):
             app.deiconify()
             app.update()
             check_app_name(app)
+            app.settings.data["frontmatter_mode"] = "blog"  # Explicitly test the legacy blog form.
             app.project.set(temp)
             assert app.open_editor_hint.get() == '(Ctrl + E)'
             press(app, '<Control-e>')
@@ -191,7 +497,7 @@ def run(Editor, REGIONS, UI_TASKS):
             buttons = body.winfo_children()[-1].winfo_children()
             original = simpledialog.askstring
             try:
-                simpledialog.askstring = lambda *a, **kw: '测试'
+                simpledialog.askstring = lambda *a, **kw: 'Exp'
                 buttons[1].invoke()
                 dialog.update()
                 tree = body.winfo_children()[1].winfo_children()[0]
@@ -199,31 +505,32 @@ def run(Editor, REGIONS, UI_TASKS):
                 dialog.update()
                 press(tree, '<Escape>')
                 dialog.update()
-                assert tree.exists('测试') and tree.exists('a_b.md')
+                assert tree.exists('Exp') and tree.exists('a_b.md')
                 assert not tree.exists('_Prepare') and not tree.exists('_hidden.md')
                 assert not tree.selection()
                 press(tree, '<Up>')
                 assert tree.selection() == ('a_b.md',)
                 press(tree, '<Down>')
-                assert tree.selection() == ('测试',)
+                assert tree.selection() == ('Exp',)
                 press(tree, '<Escape>')
                 dialog.update()
-                assert tree.exists('测试') and dialog.winfo_exists()
+                assert tree.exists('Exp') and dialog.winfo_exists()
                 toggle = body.winfo_children()[0].winfo_children()[1]
                 toggle.invoke()
                 assert tree.exists('_Prepare') and tree.exists('_hidden.md')
                 tree.selection_set('_Prepare')
                 buttons[2].invoke()
                 toggle.invoke()
-                assert tree.exists('测试') and not tree.exists('_Prepare')
-                tree.selection_set('测试')
+                assert tree.exists('Exp') and not tree.exists('_Prepare')
+                tree.selection_set('Exp')
                 buttons[2].invoke()
+                simpledialog.askstring = lambda *a, **kw: '测试'
                 buttons[0].invoke()
                 form = app.grab_current().winfo_children()[0]
                 confirm = form.winfo_children()[1].winfo_children()[1]
                 cards = form.winfo_children()[2].winfo_children()[0].winfo_children()
                 assert confirm.instate(['disabled'])
-                for card, value in zip(cards, ('测试', 'published', '2026-02-30', '[]')):
+                for card, value in zip(cards, ('测试', 'published', '2026-02-30', '[]', '2026-01-01')):
                     card.winfo_children()[-1].insert(0, value)
                 assert confirm.instate(['disabled'])
                 date = cards[2].winfo_children()[-1]
@@ -240,7 +547,7 @@ def run(Editor, REGIONS, UI_TASKS):
                 press(form.winfo_toplevel(), '<Return>')
             finally:
                 simpledialog.askstring = original
-            assert app.document_path == content / '测试/测试.md'
+            assert app.document_path == content / 'Exp/测试.md'
             assert app.document_path.is_file()
             header = read(app.document_path)
             assert app.body_editor.get('1.0', 'end-1c') == ''
@@ -493,6 +800,11 @@ def run(Editor, REGIONS, UI_TASKS):
             text.render()
             app.update()
             assert text.index('insert') == '3.0' and 'hidden' not in text.tag_names('insert')
+            assert text.bbox('insert') and text.bbox('5.0'), (
+                text.winfo_geometry(), text.bbox('insert'), text.bbox('5.0'),
+                app.mode_heading.winfo_geometry(), app.mode_title.winfo_ismapped(),
+                [w.winfo_reqwidth() for w in app.mode_heading.winfo_children()],
+                text.yview())
             assert text.bbox('insert')[1] < text.bbox('5.0')[1]
             text.insert('insert','中文测试')
             app.update()
@@ -618,21 +930,16 @@ def run(Editor, REGIONS, UI_TASKS):
             next(b for b in footer.winfo_children() if b.cget('text') == '取消').invoke()
             assert app.page == 'categories'
             check_new_article(app, content, press)
+            from gui_extensions import check_extensions
+            check_extensions(app, content, press)
+            check_mods(app, content, press)
         assert len(CATEGORIES) == 3
         for category in ('格式化文档', '批量处理数据'):
             app.choose_category(category)
             assert app.page == 'regions'
-            assert len(REGIONS) == 4
-            notices = []
-            original_showinfo = messagebox.showinfo
-            messagebox.showinfo = lambda *args, **kwargs: notices.append(args)
-            try:
-                for region in REGIONS[1:]:
-                    app.choose_region(region)
-                    assert app.page == 'regions' and app.region is None
-                assert len(notices) == 3
-            finally:
-                messagebox.showinfo = original_showinfo
+            assert [b.cget('text') for b in app.navigation_buttons] == [*app.mods.menu, 'WP']
+            app.choose_region('Note')
+            assert app.page == 'regions' and app.region is None
             app.choose_region('WP')
             assert app.page == 'workspace' and app.region == 'WP'
             assert tuple(app.task_buttons) == UI_TASKS[category]
@@ -678,6 +985,15 @@ def run(Editor, REGIONS, UI_TASKS):
         assert app.input.winfo_ismapped()
         assert app.input.winfo_rooty() >= app.winfo_rooty()
         assert app.input.winfo_rooty() + app.input.winfo_height() <= app.winfo_rooty() + app.winfo_height()
+        assert app.log.winfo_ismapped()
+        if app.step_picker.winfo_ismapped():
+            app.step_picker.current(1)
+            app.step_picker.event_generate('<<ComboboxSelected>>')
+            app.update()
+            assert app.selected_step == 1 and app.steps[1]['title'] in app.step_picker.get()
+            app.select_step(0)
+        else:
+            assert app.flow.winfo_ismapped()
         # Exercise the same drop callback used by Explorer, including Tcl paths with spaces.
         import tempfile
         from types import SimpleNamespace

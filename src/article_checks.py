@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 import yaml
 
 from body_editor import FENCE, MATH, mask_inline_code, math_source
-from editor_theme import MUTED, PANEL, TEXT
+from editor_theme import PANEL, TEXT
 from engine.core import normalized_path, read, split_document
 
 
@@ -134,19 +134,41 @@ def asset_path(project, data, ref):
     return _inside(base, base / name)
 
 
+def project_asset(project, path):
+    """Validate a document-relative file or a destination from an extension."""
+    target = _inside(project, path)
+    relative = target.relative_to(project)
+    if any(part.casefold() in {'.git', '_editor_backups', 'node_modules'}
+           or getattr(os.path, 'isreserved', lambda _: False)(part)
+           or part.endswith((' ', '.')) for part in relative.parts):
+        raise ValueError('请选择项目内的普通资源目录')
+    return target
+
+
+def relative_asset(project, document, src):
+    url = urlsplit(src.strip())
+    name = unquote(url.path).replace('\\', '/')
+    if not name or url.scheme or url.netloc or name.startswith('//') or '\0' in name:
+        raise ValueError('资源地址无效')
+    root = project if name.startswith('/') else document.parent
+    return project_asset(project, root / name.lstrip('/'))
+
+
 def _hidden(relative):
     return any(name.startswith(('_', '.')) for name in relative.parts)
 
 
-def articles(root):
+def articles(root, *, hidden=False, suffixes=('.md',)):
     if root.resolve() != root:
         return
     for directory, folders, names in os.walk(root):
         base = Path(directory)
-        folders[:] = sorted(f for f in folders if not f.startswith(('_', '.'))
+        folders[:] = sorted(f for f in folders
+                            if f.casefold() not in ('node_modules', '.git', '_editor_backups')
+                            and (hidden or not f.startswith(('_', '.')))
                             and not (base/f).is_symlink() and not (base/f).is_junction())
         for name in sorted(names):
-            if name.lower().endswith('.md') and not name.startswith(('_', '.')):
+            if name.lower().endswith(suffixes) and (hidden or not name.startswith(('_', '.'))):
                 path = base / name
                 if not path.is_symlink():
                     yield path
@@ -171,9 +193,9 @@ def _anchors(body):
 
 class LocalLinks:
     """Index permalink aliases once per check, not for every edit."""
-    def __init__(self, project):
+    def __init__(self, project, root=None):
         self.project = project
-        self.root = project / 'src/content'
+        self.root = root or project / 'src/content'
         self.routes = None
         self.anchors = {}
 
@@ -195,9 +217,7 @@ class LocalLinks:
                 route = self.routes.get(name.lower())
                 if route:
                     return route
-            if name.lower().endswith('.md'):
-                path = self.root / name.removeprefix('/src/content').lstrip('/')
-            else:
+            if not name.lower().endswith('.md'):
                 base = self.project / 'public'
                 pages = self.project / 'src/pages'
                 for root, rel in ((base, name[1:]), (pages, name[1:] + '.astro'),
@@ -205,7 +225,8 @@ class LocalLinks:
                     target = _inside(root, root / rel)
                     if target.is_file():
                         return target
-                return None
+            prefix = '/' + self.root.relative_to(self.project).as_posix() + '/'
+            path = self.root / name.removeprefix(prefix).lstrip('/')
         else:
             path = path.parent / name
         target = _inside(self.root, path)
@@ -214,7 +235,10 @@ class LocalLinks:
         if target.is_file():
             return target
         if not target.suffix:
-            for option in (target.with_suffix('.md'), target / 'index.md'):
+            options = [target / 'index.md']
+            if target != self.root:
+                options.append(target.with_suffix('.md'))
+            for option in options:
                 if _inside(self.root, option).is_file():
                     return option
         return None
@@ -264,7 +288,7 @@ def _structure(path, body, source):
         yield Issue(path, answer, '答案尚未填写')
 
 
-def check_steps(project, path, data, body, staged=(), links=None):
+def check_steps(project, path, data, body, staged=(), links=None, assets=None):
     """Yield None as a progress tick between potentially expensive validations."""
     source, fence = prose(body)
     if fence:
@@ -273,16 +297,20 @@ def check_steps(project, path, data, body, staged=(), links=None):
     links = links or LocalLinks(project)
     for ref in _references(source):
         try:
-            if ref.kind == LINK:
+            plain = assets is not None and not assets.blog
+            attachment = (plain and ref.kind == LINK and
+                          Path(unquote(urlsplit(ref.url).path)).suffix.lower() not in ('', '.md', '.mdx'))
+            if ref.kind == LINK and not attachment:
                 target = links.target(path, ref.url)
                 if not target:
                     yield Issue(path, ref.line, '站内链接无效 · ' + ref.url)
                 elif not links.anchor_row(target, ref.url, body if path == target else None):
                     yield Issue(path, ref.line, '未找到链接锚点 · ' + ref.url)
             else:
-                target = asset_path(project, data, ref)
+                target = (assets.resolve(ref.url, downloads=ref.kind != IMAGE) if assets is not None
+                          else asset_path(project, data, ref))
                 if not target.is_file() and target not in staged:
-                    yield Issue(path, ref.line, ref.kind + '不存在 · ' + unquote(ref.url))
+                    yield Issue(path, ref.line, (FILE if attachment else ref.kind) + '不存在 · ' + unquote(ref.url))
         except READ_ERRORS:
             yield Issue(path, ref.line, ref.kind + '路径无效 · ' + ref.url)
         yield None
@@ -324,7 +352,7 @@ def _dialog(editor, parent, title):
     window.title(title)
     frame = ttk.Frame(window, padding=14)
     frame.pack(fill='both', expand=True)
-    status = ttk.Label(frame, foreground=MUTED)
+    status = ttk.Label(frame, style='Muted.TLabel')
     status.pack(anchor='w', pady=(0, 8))
     table = ttk.Frame(frame)
     table.pack(fill='both', expand=True)
@@ -412,7 +440,7 @@ def _review(editor, parent, project, paths, current=None):
             pass
         preview.configure(state='disabled')
 
-    links = LocalLinks(project)
+    links = LocalLinks(project, editor.article_root)
 
     def scan():
         for i, path in enumerate(paths, 1):
@@ -423,7 +451,8 @@ def _review(editor, parent, project, paths, current=None):
                 else:
                     data, _, body = split_document(read(path))
                     staged = ()
-                for issue in check_steps(project, path, data, body, staged, links):
+                for issue in check_steps(project, path, data, body, staged, links,
+                                         editor.body_editor.assets if current else None):
                     if issue:
                         add(issue)
                     yield
@@ -487,7 +516,7 @@ def show_checks(editor):
 
 def show_links(editor):
     """Prefer open buffers when looking up incoming and outgoing links."""
-    index = LocalLinks(editor.document_context.project)
+    index = LocalLinks(editor.document_context.project, editor.document_context.articles)
     path = editor.document_path
     buffers = {path: editor.body_editor.get('1.0', 'end-1c')}
     for doc, page in getattr(getattr(editor, 'desk', None), 'pages', {}).items():

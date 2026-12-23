@@ -3,7 +3,6 @@ import tkinter as tk
 from tkinter import ttk
 
 import shortcuts
-from editor_theme import MUTED, TEXT
 
 
 def show_blacklist(editor):
@@ -52,9 +51,9 @@ def show_blacklist(editor):
         selection_changed()
         count = sum(key in bindings for key in values)
         if count:
-            status.configure(text=f'保存后将解除上表中的 {count} 项绑定。', foreground=TEXT)
+            status.configure(text=f'保存后将解除上表中的 {count} 项绑定。', style='TLabel')
         else:
-            status.configure(text='点击“添加”，再按下要放行的快捷键。', foreground=MUTED)
+            status.configure(text='点击“添加”，再按下要放行的快捷键。', style='Muted.TLabel')
 
     def record():
         if dialog.recording_shortcut:
@@ -64,7 +63,7 @@ def show_blacklist(editor):
         add_button.configure(text='取消录入')
         save_button.state(['disabled'])
         selection_changed()
-        status.configure(text='请按下快捷键，按 Esc 取消录入。', foreground=TEXT)
+        status.configure(text='请按下快捷键，按 Esc 取消录入。', style='TLabel')
         dialog.focus_set()
 
     def capture(event):
